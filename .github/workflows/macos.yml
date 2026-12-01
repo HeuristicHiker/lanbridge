@@ -133,6 +133,31 @@ jobs:
           test -f "$RUNNER_TEMP/lanbridge-settings/settings.conf"
           kill "$pid"
 
+      # The in-app updater installs a build only if it satisfies the running
+      # copy's "designated requirement". This runs the same test, with the
+      # same form of command, in both directions.
+      - name: Check what the updater would accept
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/LanBridge.app"
+          rule="$(codesign --display --requirements - "$app" 2>/dev/null | sed -n 's/^.*designated => //p')"
+          echo "rule: $rule"
+          if [[ "$rule" == *cdhash* ]]; then
+            echo "ad-hoc build (no certificate available): nothing to compare"
+            exit 0
+          fi
+          # Signed by the project's certificate and no other.
+          [[ "$rule" == *'certificate leaf = H"b35c58d39ad2982a48c1ee719b37679a50ae9e39"'* ]]
+          codesign --verify "-R=$rule" "$app"
+          # The same app signed by anyone else must be refused.
+          cp -R "$app" "$RUNNER_TEMP/Other.app"
+          codesign --force --sign - "$RUNNER_TEMP/Other.app"
+          if codesign --verify "-R=$rule" "$RUNNER_TEMP/Other.app" 2>/dev/null; then
+            echo "a build signed by someone else passed the updater's test" >&2
+            exit 1
+          fi
+          echo "a build signed by someone else is refused"
+
   # Kept apart from the build so the token that can write to the repository
   # never runs alongside build scripts or dependencies.
   publish:
