@@ -1,13 +1,19 @@
-//! Checking for a newer build and downloading it.
+//! Checking for a newer build, downloading it, and putting it in place.
 //!
 //! This is the only part of lanbridge that touches the internet, and it runs
-//! only when asked. It never installs or runs what it downloads: the new
-//! file is saved to the Downloads folder for the user to open.
+//! only when asked: nothing here happens without a click.
 //!
 //! Each file in the project's rolling release has a small companion,
 //! `<file>.build`, holding the commit it was built from. Checking means
-//! fetching that and comparing it with this build; downloading means
-//! fetching the file itself.
+//! fetching that and comparing it with this build.
+//!
+//! There are two ways to take a newer build:
+//!
+//! * [`download`] saves it to the Downloads folder and does nothing more.
+//! * [`install`] puts it where the running copy is, keeping the old copy
+//!   beside it until the new one has started, and [`Installed::relaunch`]
+//!   opens it. The app then quits. Nothing else is involved: no installer,
+//!   no helper process, nothing that keeps running.
 //!
 //! The transfers are done by the `curl` that ships with Windows and macOS,
 //! run by its full system path, restricted to HTTPS. That keeps a TLS
@@ -15,8 +21,9 @@
 //! certificate store. Nothing is sent beyond the two requests themselves.
 //!
 //! What this trusts: GitHub, the HTTPS connection to it, and whatever is in
-//! the release. The builds are unsigned, so a download is exactly as
-//! trustworthy as the repository's release and no more.
+//! the release. On macOS an update is also required to be signed by the same
+//! certificate as the running copy. On Windows the builds are unsigned, so
+//! an update is exactly as trustworthy as the repository's release.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -66,6 +73,214 @@ pub fn download() -> Result<PathBuf, String> {
     }
     std::fs::rename(&partial, &target).map_err(|e| format!("could not save {}: {e}", target.display()))?;
     Ok(target)
+}
+
+/// A newer build that has been put where the running copy was.
+#[derive(Debug)]
+pub struct Installed {
+    /// What to open: the program file on Windows, the app bundle on macOS.
+    target: PathBuf,
+}
+
+impl Installed {
+    /// Opens the new copy. Call this once the running copy has let go of
+    /// its network port and its single-instance lock, then quit.
+    pub fn relaunch(&self) -> Result<(), String> {
+        let mut command = if cfg!(target_os = "macos") {
+            let mut c = Command::new("/usr/bin/open");
+            // -n: a new instance, even though this one is still closing.
+            c.arg("-n").arg(&self.target);
+            c
+        } else {
+            Command::new(&self.target)
+        };
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("the update is in place but could not be opened ({e}). Close LanBridge and open it again."))
+    }
+}
+
+/// Where the previous copy waits until the new one has started, and where a
+/// new copy is assembled before it takes the real name.
+fn beside(target: &Path, suffix: &str) -> PathBuf {
+    let mut name = target.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    target.with_file_name(name)
+}
+
+/// Downloads the release's build for this operating system and puts it in
+/// place of the running copy. The running copy keeps running: an open
+/// program can be renamed, just not overwritten.
+pub fn install() -> Result<Installed, String> {
+    let asset = asset()?;
+    let target = install_target()?;
+    let (staged, previous) = (beside(&target, ".new"), beside(&target, ".old"));
+    remove(&staged);
+    let fetched = fetch_into(asset, &staged);
+    if let Err(e) = fetched {
+        remove(&staged);
+        return Err(e);
+    }
+    // The swap: two renames in one folder. If the second fails, the first
+    // is undone, so there is always a working copy under the real name.
+    remove(&previous);
+    std::fs::rename(&target, &previous).map_err(|e| {
+        remove(&staged);
+        format!("could not replace {} ({e}). Use Download instead and replace it by hand.", target.display())
+    })?;
+    if let Err(e) = std::fs::rename(&staged, &target) {
+        let _ = std::fs::rename(&previous, &target);
+        remove(&staged);
+        return Err(format!("could not put the update in place ({e})"));
+    }
+    Ok(Installed { target })
+}
+
+/// Deletes what an update leaves beside the app: the previous copy, kept
+/// until the new one had started. Called when the app opens. The previous
+/// copy may still be closing, so this keeps trying for a few seconds.
+pub fn clean_up_after_install() {
+    let Ok(target) = install_target() else { return };
+    let leftovers = [beside(&target, ".old"), beside(&target, ".new")];
+    for _ in 0..20 {
+        leftovers.iter().for_each(|path| remove(path));
+        if leftovers.iter().all(|path| !path.exists()) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
+/// Deletes a file or a folder, whichever it is. A missing one is fine.
+fn remove(path: &Path) {
+    if path.is_dir() {
+        let _ = std::fs::remove_dir_all(path);
+    } else {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// The thing an update replaces: this program's file on Windows.
+#[cfg(not(target_os = "macos"))]
+fn install_target() -> Result<PathBuf, String> {
+    if !cfg!(target_os = "windows") {
+        return Err("there are no builds for this operating system".to_string());
+    }
+    std::env::current_exe().map_err(|e| format!("could not find where LanBridge is running from ({e})"))
+}
+
+/// The thing an update replaces: on macOS the app bundle this program is
+/// running inside, `LanBridge.app/Contents/MacOS/lanbridge`.
+#[cfg(target_os = "macos")]
+fn install_target() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("could not find where LanBridge is running from ({e})"))?;
+    let bundle = exe.ancestors().nth(3).filter(|b| b.extension().is_some_and(|e| e == "app") && exe.starts_with(b.join("Contents").join("MacOS")));
+    let Some(bundle) = bundle else {
+        return Err("this copy of LanBridge is not inside an app bundle, so it cannot replace itself".to_string());
+    };
+    // Opened straight from the disk image or the Downloads folder, macOS
+    // runs a read-only temporary copy: there is nothing lasting to replace.
+    if bundle.components().any(|c| c.as_os_str() == "AppTranslocation") || bundle.starts_with("/Volumes") {
+        return Err("macOS is running LanBridge from a temporary copy. Move it to Applications, open it from there, then update.".to_string());
+    }
+    Ok(bundle.to_path_buf())
+}
+
+/// Windows: the release file is the program itself.
+#[cfg(not(target_os = "macos"))]
+fn fetch_into(asset: &str, staged: &Path) -> Result<(), String> {
+    curl(&["--max-time", "900", "--max-filesize", "268435456", "--output"], Some(staged), &format!("{RELEASE}{asset}"))?;
+    // Not a check of who made it, only that it is a whole Windows program
+    // and not, say, an error page saved under its name.
+    let looks_right = std::fs::read(staged).is_ok_and(|bytes| is_windows_program(&bytes));
+    if looks_right {
+        Ok(())
+    } else {
+        Err("what was downloaded is not a Windows program".to_string())
+    }
+}
+
+/// True for the layout every Windows program file has: an "MZ" header
+/// pointing at a "PE" header that lies inside the file.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn is_windows_program(bytes: &[u8]) -> bool {
+    let Some(at) = bytes.get(0x3C..0x40) else { return false };
+    let pe = u32::from_le_bytes([at[0], at[1], at[2], at[3]]) as usize;
+    bytes.starts_with(b"MZ") && pe.checked_add(4).and_then(|end| bytes.get(pe..end)) == Some(b"PE\0\0".as_slice())
+}
+
+/// macOS: the release file is a disk image holding the app. It is mounted
+/// out of sight, checked, copied out, and unmounted.
+#[cfg(target_os = "macos")]
+fn fetch_into(asset: &str, staged: &Path) -> Result<(), String> {
+    let work = std::env::temp_dir().join(format!("lanbridge-update-{}", std::process::id()));
+    remove(&work);
+    let (image, mount) = (work.join("update.dmg"), work.join("mount"));
+    std::fs::create_dir_all(&mount).map_err(|e| format!("could not use {}: {e}", work.display()))?;
+    let result = (|| {
+        curl(&["--max-time", "900", "--max-filesize", "268435456", "--output"], Some(&image), &format!("{RELEASE}{asset}"))?;
+        let mount_point = mount.to_string_lossy();
+        tool("/usr/bin/hdiutil", &["attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", &mount_point, &image.to_string_lossy()])
+            .map_err(|e| format!("could not open the downloaded disk image ({e})"))?;
+        let copied = copy_checked_app(&mount.join("LanBridge.app"), staged);
+        let _ = tool("/usr/bin/hdiutil", &["detach", &mount_point, "-force"]);
+        copied
+    })();
+    remove(&work);
+    result
+}
+
+/// Checks the app in the mounted image and copies it to `staged`.
+#[cfg(target_os = "macos")]
+fn copy_checked_app(new_app: &Path, staged: &Path) -> Result<(), String> {
+    if !new_app.join("Contents").join("MacOS").join("lanbridge").is_file() {
+        return Err("the downloaded disk image does not contain LanBridge".to_string());
+    }
+    let new_app_text = new_app.to_string_lossy();
+    // Whole and unmodified since it was signed.
+    tool("/usr/bin/codesign", &["--verify", "--deep", "--strict", &new_app_text])
+        .map_err(|e| format!("the update's signature does not check out ({e})"))?;
+    // And signed by whoever signed this copy. A signed app carries a rule,
+    // its "designated requirement", that says what counts as the same app;
+    // it is the rule macOS itself uses to decide whether an update keeps
+    // this app's privacy permissions. The update must satisfy this copy's.
+    if let Some(rule) = install_target().ok().and_then(|current| designated_requirement(&current)) {
+        tool("/usr/bin/codesign", &["--verify", &format!("-R={rule}"), &new_app_text])
+            .map_err(|_| "the update is not signed by the same certificate as this copy of LanBridge, so it was not installed".to_string())?;
+    }
+    tool("/usr/bin/ditto", &[&new_app_text, &staged.to_string_lossy()]).map_err(|e| format!("could not copy the update into place ({e})"))?;
+    Ok(())
+}
+
+/// The rule the running app's signature sets for what counts as the same
+/// app, or `None` if it names no signer: an ad-hoc signature (a build from
+/// source) only ever matches its own exact bytes, so no update could pass.
+#[cfg(target_os = "macos")]
+fn designated_requirement(app: &Path) -> Option<String> {
+    let said = tool("/usr/bin/codesign", &["--display", "--requirements", "-", &app.to_string_lossy()]).ok()?;
+    parse_designated_requirement(&said)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_designated_requirement(codesign_output: &str) -> Option<String> {
+    let rule = codesign_output.lines().find_map(|line| line.split_once("designated => ").map(|(_, rule)| rule.trim()))?;
+    (!rule.is_empty() && !rule.contains("cdhash")).then(|| rule.to_string())
+}
+
+/// Runs one of the operating system's own tools, by full path, and returns
+/// what it printed. An error carries what the tool said went wrong.
+#[cfg(target_os = "macos")]
+fn tool(path: &str, args: &[&str]) -> Result<String, String> {
+    let result = Command::new(path).args(args).stdin(Stdio::null()).output().map_err(|e| format!("could not run {path} ({e})"))?;
+    if result.status.success() {
+        Ok(String::from_utf8_lossy(&result.stdout).into_owned())
+    } else {
+        Err(String::from_utf8_lossy(&result.stderr).trim().to_string())
+    }
 }
 
 /// Shows the downloaded file in Explorer or Finder.
@@ -237,6 +452,46 @@ mod tests {
     fn the_downloads_folder_is_a_real_absolute_path() {
         let folder = downloads_folder();
         assert!(folder.is_absolute(), "{folder:?}");
+    }
+
+    #[test]
+    fn leftovers_sit_beside_the_app_under_its_own_name() {
+        assert_eq!(beside(Path::new("/Applications/LanBridge.app"), ".old"), Path::new("/Applications/LanBridge.app.old"));
+        assert_eq!(beside(Path::new("C:\\Tools\\lanbridge (1).exe"), ".new"), Path::new("C:\\Tools\\lanbridge (1).exe.new"));
+    }
+
+    #[test]
+    fn a_windows_program_is_told_from_other_downloads() {
+        let mut program = vec![0u8; 0x100];
+        program[..2].copy_from_slice(b"MZ");
+        program[0x3C] = 0x80;
+        program[0x80..0x84].copy_from_slice(b"PE\0\0");
+        assert!(is_windows_program(&program));
+
+        assert!(!is_windows_program(b"<!DOCTYPE html><html>Not Found</html>"));
+        assert!(!is_windows_program(b"MZ"));
+        assert!(!is_windows_program(&[]));
+        // The header points past the end of the file.
+        let mut cut_short = program.clone();
+        cut_short.truncate(0x82);
+        assert!(!is_windows_program(&cut_short));
+        let mut wild = program.clone();
+        wild[0x3C..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(!is_windows_program(&wild));
+    }
+
+    #[test]
+    fn the_signer_rule_is_read_from_what_codesign_prints() {
+        let signed = "Executable=/Applications/LanBridge.app/Contents/MacOS/lanbridge\ndesignated => identifier \"io.github.heuristichiker.lanbridge\" and certificate leaf = H\"b35c58d39ad2982a48c1ee719b37679a50ae9e39\"\n";
+        assert_eq!(
+            parse_designated_requirement(signed).as_deref(),
+            Some("identifier \"io.github.heuristichiker.lanbridge\" and certificate leaf = H\"b35c58d39ad2982a48c1ee719b37679a50ae9e39\"")
+        );
+        // Some versions print it as a comment.
+        assert!(parse_designated_requirement("# designated => identifier \"x\" and certificate leaf = H\"00\"").is_some());
+        // An ad-hoc signature names no signer.
+        assert_eq!(parse_designated_requirement("designated => cdhash H\"0123456789abcdef0123456789abcdef01234567\""), None);
+        assert_eq!(parse_designated_requirement("no requirement here"), None);
     }
 
     #[test]

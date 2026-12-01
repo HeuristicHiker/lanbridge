@@ -556,6 +556,12 @@ footer {
   gap: 12px;
 }
 
+.update-actions {
+  display: flex;
+  flex: none;
+  gap: 8px;
+}
+
 .update-done {
   display: flex;
   flex-direction: column;

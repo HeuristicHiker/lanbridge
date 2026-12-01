@@ -23,7 +23,7 @@ const ui = {
   dragging: false,
   /** The arrangement just chosen, shown until the app confirms it. */
   pendingEdge: null,
-  /** Update check: {state: 'idle'|'checking'|'current'|'available'|'downloading'|'downloaded'|'error', latest, path, error}. */
+  /** Update check: {state: 'idle'|'checking'|'current'|'available'|'downloading'|'downloaded'|'installing'|'error', latest, path, error}. */
   update: { state: 'idle' },
   checkedAtLaunch: false,
 };
@@ -44,6 +44,7 @@ const api = {
   setCheckUpdates: (on) => invoke('set_check_updates', { on }),
   checkUpdate: () => invoke('check_update'),
   downloadUpdate: () => invoke('download_update'),
+  installUpdate: () => invoke('install_update'),
   showDownload: (path) => invoke('show_download', { path }),
   permissions: () => invoke('permissions'),
   requestPermission: (permission) => invoke('request_permission', { permission }),
@@ -161,6 +162,20 @@ async function checkUpdate() {
   render();
 }
 
+/** Replaces this copy with the new build. If it works, the app closes and
+ * the new copy opens, so there is nothing more to show here. */
+async function installUpdate() {
+  const latest = ui.update.latest;
+  ui.update = { state: 'installing', latest };
+  render();
+  try {
+    await api.installUpdate();
+  } catch (error) {
+    ui.update = { state: 'error', error: message(error) };
+    render();
+  }
+}
+
 async function downloadUpdate() {
   const latest = ui.update.latest;
   ui.update = { state: 'downloading', latest };
@@ -175,7 +190,7 @@ async function downloadUpdate() {
 
 function updatesPane() {
   const u = ui.update;
-  const busy = u.state === 'checking' || u.state === 'downloading';
+  const busy = u.state === 'checking' || u.state === 'downloading' || u.state === 'installing';
   let status = null;
   if (u.state === 'checking') status = h('p', { class: 'label' }, 'Checking');
   else if (u.state === 'current') status = h('p', null, h('span', { class: 'done' }, 'Up to date.'), ` Build ${u.latest} is the newest.`);
@@ -184,9 +199,16 @@ function updatesPane() {
       'p',
       { class: 'update-line' },
       h('span', null, h('span', { class: 'notice' }, 'Update available.'), ` Build ${u.latest}.`),
-      h('button', { class: 'primary', onclick: downloadUpdate }, 'Download'),
+      h(
+        'span',
+        { class: 'update-actions' },
+        h('button', { onclick: downloadUpdate }, 'Download only'),
+        h('button', { class: 'primary', onclick: installUpdate }, 'Update and restart'),
+      ),
     );
   else if (u.state === 'downloading') status = h('p', { class: 'label' }, `Downloading build ${u.latest}`);
+  else if (u.state === 'installing')
+    status = h('p', { class: 'label' }, `Installing build ${u.latest}. LanBridge will close and reopen.`);
   else if (u.state === 'downloaded')
     status = h(
       'div',
@@ -221,7 +243,7 @@ function updatesPane() {
     h(
       'p',
       { class: 'caption' },
-      'Checking contacts github.com; nothing else in LanBridge uses the internet. A download is saved to your Downloads folder and is never opened or installed for you.',
+      'Checking contacts github.com; nothing else in LanBridge uses the internet. "Update and restart" replaces this copy with the new build and reopens it. "Download only" saves the new build to your Downloads folder and does nothing more.',
     ),
   );
 }

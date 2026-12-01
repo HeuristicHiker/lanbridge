@@ -23,6 +23,11 @@ impl App {
     }
 }
 
+/// The single-instance lock, held for as long as the app runs. It is here
+/// rather than in `main` so that an update can let go of it early, for the
+/// new copy to take.
+struct Lock(std::sync::Mutex<Option<InstanceLock>>);
+
 /// The core writes its own JSON; this only re-reads it into the form the
 /// window bridge takes.
 fn to_value(snapshot: &Snapshot) -> Value {
@@ -91,8 +96,8 @@ fn set_check_updates(app: State<'_, App>, on: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Asks the project's release which build it holds. This and
-/// `download_update` are the only things in the app that use the internet.
+/// Asks the project's release which build it holds. This, `download_update`
+/// and `install_update` are the only things in the app that use the internet.
 #[tauri::command]
 async fn check_update() -> Result<Value, String> {
     let info = tauri::async_runtime::spawn_blocking(|| update::check(env!("LANBRIDGE_BUILD")))
@@ -106,6 +111,31 @@ async fn check_update() -> Result<Value, String> {
 async fn download_update() -> Result<String, String> {
     let path = tauri::async_runtime::spawn_blocking(update::download).await.map_err(|e| e.to_string())??;
     Ok(path.to_string_lossy().into_owned())
+}
+
+/// Replaces this copy of the app with the newest build, opens that, and
+/// quits. If anything fails before the swap, this copy carries on untouched.
+#[tauri::command]
+async fn install_update(handle: AppHandle) -> Result<(), String> {
+    let installed = tauri::async_runtime::spawn_blocking(update::install).await.map_err(|e| e.to_string())??;
+    // The new copy needs this one's network port and single-instance lock,
+    // so both are given up before it is opened.
+    let closing = handle.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(app) = closing.try_state::<App>() {
+            if let Ok(core) = &app.0 {
+                core.shutdown();
+            }
+        }
+        if let Some(lock) = closing.try_state::<Lock>() {
+            lock.0.lock().unwrap().take();
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    installed.relaunch()?;
+    handle.exit(0);
+    Ok(())
 }
 
 #[tauri::command]
@@ -146,7 +176,7 @@ fn main() {
     // One copy per settings folder. A second launch asks the first to show
     // its window and exits. If the lock cannot even be tried, carry on: the
     // window will report whatever is wrong with the folder.
-    let _lock = match InstanceLock::acquire(&dir) {
+    let lock = match InstanceLock::acquire(&dir) {
         Ok(Some(lock)) => Some(lock),
         Ok(None) => {
             lb_net::activate_running(&dir);
@@ -155,8 +185,13 @@ fn main() {
         Err(_) => None,
     };
 
+    // If this copy was just put in place by an update, the previous one is
+    // still beside it. It is deleted once it has finished closing.
+    std::thread::spawn(update::clean_up_after_install);
+
     let app = tauri::Builder::default()
         .setup(move |app| {
+            app.manage(Lock(std::sync::Mutex::new(lock)));
             let handle = app.handle().clone();
             let started = Core::start(
                 dir,
@@ -187,6 +222,7 @@ fn main() {
             set_check_updates,
             check_update,
             download_update,
+            install_update,
             show_download,
             permissions,
             request_permission,

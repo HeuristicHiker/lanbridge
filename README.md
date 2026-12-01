@@ -54,11 +54,18 @@ If you prefer the terminal, this replaces steps 2 and 3:
 xattr -dr com.apple.quarantine /Applications/LanBridge.app
 ```
 
-**After each update**, macOS may ask for Accessibility and Input Monitoring
-again. It ties those grants to the app's signature, and an unsigned build has
-a different one every time. If the switches are already on but LanBridge still
-says "Not granted", remove LanBridge from both lists with the minus button,
-then grant them again.
+**Permissions and updates.** macOS ties the Accessibility and Input
+Monitoring grants to who signed the app. Builds from this repository are all
+signed with the same certificate (the project's own, not one from Apple), so
+an update keeps its grants. Two cases still need them granted again:
+
+- The first time you move from an older build, made before the builds were
+  signed this way, to a current one.
+- A build you compile yourself, which has no certificate behind it.
+
+If the switches are already on but LanBridge still says "Not granted",
+remove LanBridge from both lists with the minus button, then grant them
+again.
 
 ## Using it
 
@@ -115,14 +122,21 @@ arrives.
 ## Updating
 
 The **Updates** pane at the bottom of the window shows the build you are
-running. **Check for update** asks GitHub whether a newer one exists, and
-**Download** saves it to your Downloads folder. Nothing is installed for
-you:
+running. **Check for update** asks GitHub whether a newer one exists. If
+there is one, you choose:
 
-- **Windows:** quit LanBridge and run the new `.exe` in place of the old one.
-- **macOS:** quit LanBridge, open the new `.dmg` and drag LanBridge into
-  Applications, replacing the old one. macOS may then ask for Accessibility
-  and Input Monitoring again (see above).
+- **Update and restart** downloads the new build, puts it where the running
+  copy is, and reopens LanBridge. Nothing happens without that click, and
+  no installer or background helper is involved.
+  - On Windows the program file is replaced where it sits, under the name
+    it already has, so the firewall rule you allowed still applies.
+  - On macOS the app in Applications is replaced. It has to be running from
+    Applications (not from the disk image), and macOS may ask whether
+    LanBridge may update apps: allow it.
+  - The previous copy is kept beside the new one, with `.old` added to its
+    name, until the new one has started. Then it is deleted.
+- **Download only** saves the new build to your Downloads folder and does
+  nothing more. Quit LanBridge and put it in place of the old one yourself.
 
 Both machines should run the same build. Checking at launch is off unless
 you tick the box; with it off, the app never contacts the internet.
@@ -158,7 +172,7 @@ To remove lanbridge completely, delete the app and those folders.
 - **Several monitors.** The edge that crosses over is the outer edge of the
   whole desktop on that side.
 - **Caps Lock** pressed on a Windows keyboard does not toggle on the Mac.
-- **Unsigned builds.** See the first-launch steps above.
+- **No Apple or Microsoft signature.** See the first-launch steps above.
 - **Same network.** Both machines must be on the same LAN. Guest Wi-Fi and
   some mesh systems isolate devices from each other, which blocks both
   discovery and connection. VPN addresses are not treated as local.

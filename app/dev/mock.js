@@ -113,6 +113,9 @@ async function invoke(command, args = {}) {
     case 'check_update':
       await new Promise((r) => setTimeout(r, 400));
       return { current: 'dev', latest: 'abc1234', available: true };
+    case 'install_update':
+      await new Promise((r) => setTimeout(r, 1500));
+      throw 'this is the browser preview, so there is nothing to replace';
     case 'download_update':
       await new Promise((r) => setTimeout(r, 600));
       return 'C:\\Users\\you\\Downloads\\lanbridge-windows-x64-abc1234.exe';

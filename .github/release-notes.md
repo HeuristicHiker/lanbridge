@@ -16,6 +16,9 @@ blocked: open System Settings, go to Privacy & Security, scroll down and
 choose "Open Anyway". Full steps are in the
 [README](https://github.com/HeuristicHiker/lanbridge#first-launch-on-macos).
 
-These builds are unsigned previews. Read
+Later builds can be fetched from inside the app: see "Updates" at the bottom
+of its window.
+
+These builds are previews with no Apple or Microsoft signature. Read
 [SECURITY.md](https://github.com/HeuristicHiker/lanbridge/blob/main/SECURITY.md)
 before relying on them.

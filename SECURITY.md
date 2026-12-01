@@ -17,10 +17,11 @@ you run it.
   screenshots included.
 - **Local network only.** No account, no relay server, no telemetry. The
   app ignores anything that does not come from a local-network address.
-- **The one exception is the update check,** which contacts github.com only
-  when you press the button or have switched on checking at launch (off by
-  default). It downloads a file to your Downloads folder and never opens or
-  installs it.
+- **The one exception is the updater,** which contacts github.com only when
+  you press a button or have switched on checking at launch (off by
+  default). Checking never installs anything. **Update and restart**
+  replaces the app with the build in this repository's release and reopens
+  it, on your click only.
 - **Pairing** needs a six digit code read off the other screen. An attacker
   on your network gets one guess per attempt, each wrong guess changes the
   code, and five wrong guesses close pairing.
@@ -36,8 +37,9 @@ you run it.
   The window is still drawn by Tauri (about 210 more crates on Windows),
   which is planned to be replaced. Every version is pinned with a checksum;
   none of it has been audited line by line.
-- **Builds are unsigned** and made by GitHub Actions from this repository.
-  If you do not want to trust that, build from source.
+- **Builds carry no Apple or Microsoft signature** and are made by GitHub
+  Actions from this repository. If you do not want to trust that, build
+  from source.
 - **Use it only on networks you trust,** and allow it through the Windows
   firewall on *private* networks only.
 
@@ -378,25 +380,44 @@ of this third-party code for lanbridge's sake.
 - They are **not signed** with a Windows code-signing certificate or an
   Apple Developer ID, which is why SmartScreen and Gatekeeper warn on first
   launch. The warning cannot tell you whether the file is the one this
-  repository built. The macOS build is ad-hoc signed only so that it can run
-  on Apple silicon.
+  repository built.
+- The macOS build **is signed with this project's own self-signed
+  certificate.** Nobody vouches for that certificate, so it does not make
+  Gatekeeper trust the app and proves nothing to someone downloading it for
+  the first time. It does two things:
+  - Every build has the same signer, so macOS treats an update as the same
+    app and keeps its Accessibility and Input Monitoring grants.
+  - The in-app updater refuses a build that is not signed by the same
+    certificate as the copy that is running (see below).
+
+  The certificate's SHA-1 fingerprint is
+  `B35C58D39AD2982A48C1EE719B37679A50AE9E39`. You can see who signed a copy
+  with `codesign -d -r- /Applications/LanBridge.app`.
+- The certificate's private key exists only as a secret in this GitHub
+  repository. The workflow is split so that the job holding it runs nothing
+  but this repository's bundling script and tools that ship with macOS; the
+  job that compiles the code and its dependencies never sees it. Anyone who
+  could change the workflow on `main`, or the repository's secrets, could
+  sign with it. A build signed with it inherits, on a Mac that already
+  granted them, the permissions to watch and inject input, without macOS
+  asking again. That is the cost of not being asked after every update.
+- A build from source, or from a fork, has no access to the certificate and
+  gets an ad-hoc signature, which Apple silicon needs to run code at all.
 - Builds are not reproducible bit for bit, so a download cannot be checked
   against a local build by comparing hashes.
 - If you would rather not trust the hosted build, build it yourself; the
   README has the two commands.
-- On macOS, the Accessibility and Input Monitoring grants are tied to the
-  app's signature. Because an unsigned build's signature changes every time,
-  macOS may ask again after each update.
 
 ## 12. Updates
 
-The app can tell you a newer build exists and fetch it. It does nothing
-else: no automatic installation, no background checking.
+The app can tell you a newer build exists, fetch it, and put it in place.
+Nothing is installed without a click, and nothing checks in the background.
 
-- **When it runs.** Only when you press **Check for update** or
-  **Download**, or at launch if you have ticked "Check each time LanBridge
-  opens". That box is off by default, so an untouched install never
-  contacts the internet.
+- **When it runs.** Only when you press **Check for update**, **Update and
+  restart** or **Download only**, or at launch if you have ticked "Check
+  each time LanBridge opens". That box is off by default, so an untouched
+  install never contacts the internet. A check at launch only reports; it
+  never installs.
 - **What it contacts.** `github.com` and the host GitHub redirects release
   downloads to, over HTTPS only. A check fetches a 41 byte file naming the
   commit the release was built from; a download fetches the app. GitHub
@@ -406,17 +427,36 @@ else: no automatic installation, no background checking.
   full system path, restricted to HTTPS including after redirects. This
   keeps a TLS implementation out of the app and uses the operating system's
   certificate store.
-- **What happens to the download.** It is saved to your Downloads folder
-  under a name that includes its build id, for example
-  `lanbridge-windows-x64-29fbc8b.exe`. The app never opens, runs or
-  installs it. You quit LanBridge and put the new file in place of the old
-  one yourself.
-- **What it does not verify.** The builds are unsigned and the check is "is
-  the release different from what I am running". A download is exactly as
-  trustworthy as this repository's release: if the GitHub account or its
-  build workflow were compromised, the updater would fetch the compromised
-  build, the same as a manual download would. Because nothing is installed
-  automatically, you still decide whether to run it.
+- **Download only.** The new build is saved to your Downloads folder under
+  a name that includes its build id, for example
+  `lanbridge-windows-x64-29fbc8b.exe`. The app does not open, run or
+  install it.
+- **Update and restart.** The new build is downloaded next to the running
+  copy and swapped with it by renaming: the running copy becomes
+  `<name>.old`, the new one takes its name. LanBridge then closes its
+  network port, opens the new copy and quits. The new copy deletes the
+  `.old` one when it starts. There is no installer, no elevation, no helper
+  process and nothing scheduled. On macOS the new app is copied out of the
+  downloaded disk image, which is mounted out of sight and then discarded;
+  the system tools `hdiutil`, `codesign`, `ditto` and `open` are run by
+  their full paths.
+- **What is verified, on macOS.** The new app's signature must be intact,
+  and it must be signed by the same certificate as the running copy:
+  precisely, it must satisfy the running copy's "designated requirement",
+  the rule macOS itself uses to decide whether two builds are the same app.
+  A build that fails either check is not installed. A copy built from
+  source has no certificate to compare against, so only the first check
+  applies to it.
+- **What is verified, on Windows.** Only that the download is a whole
+  Windows program rather than, say, an error page. Windows builds are
+  unsigned, so there is nothing to check a signer against.
+- **What that amounts to.** An update is as trustworthy as this
+  repository's release. If the GitHub account or its build workflow were
+  compromised, "Update and restart" would install and run the compromised
+  build on your click, where a manual download would at least leave you to
+  open it. On macOS the attacker would additionally need the signing
+  secret, which the same compromise is likely to give them. If that is not
+  a trade you want, use **Download only**, or build from source.
 - **A side effect.** Files fetched this way do not carry the "downloaded
   from the internet" mark that browsers add, so Windows SmartScreen and
   macOS Gatekeeper do not show their first-launch warning for them.

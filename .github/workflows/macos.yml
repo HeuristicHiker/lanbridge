@@ -5,9 +5,19 @@ name: macOS build
 # release. Pull requests only build and test.
 #
 # The only tools involved are cargo and what ships with macOS: there is no
-# Node, npm or bundler. The app is ad-hoc signed: there is no Apple Developer
-# ID behind it, so macOS asks the user to allow it on first launch. See the
-# README.
+# Node, npm or bundler.
+#
+# Builds of main are signed with the project's own self-signed certificate.
+# Apple does not vouch for it, so macOS still asks the user to allow the app
+# on first launch; what it buys is that an update is the same app to macOS and
+# keeps its privacy permissions. See the README and SECURITY.md.
+#
+# Four jobs, so that each secret is only ever present where nothing but this
+# repository's own scripts and the operating system's tools run:
+#   build    compiles, with every dependency's build script. No secrets.
+#   bundle   assembles and signs the app. Has the signing certificate.
+#   launch   starts the finished app once, to see that macOS will run it.
+#   publish  uploads to the release. Has the token that can write to it.
 
 on:
   push:
@@ -46,7 +56,34 @@ jobs:
       - name: Build for Intel
         run: cargo build --locked --release -p lanbridge --target x86_64-apple-darwin
 
-      - name: Assemble the app and disk image
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lanbridge-macos-binaries
+          path: |
+            target/aarch64-apple-darwin/release/lanbridge
+            target/x86_64-apple-darwin/release/lanbridge
+          if-no-files-found: error
+          retention-days: 1
+
+  # No compiler and no dependencies here: only this repository's bundling
+  # script and tools that ship with macOS. The compiled binaries are handled
+  # as files and never run.
+  bundle:
+    needs: build
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: lanbridge-macos-binaries
+          path: target
+
+      - name: Assemble and sign the app and disk image
+        env:
+          # Empty on pull requests from forks, which then get an ad-hoc
+          # signature.
+          MACOS_SIGN_P12: ${{ secrets.MACOS_SIGN_P12 }}
+          MACOS_SIGN_PASSWORD: ${{ secrets.MACOS_SIGN_PASSWORD }}
         run: .github/scripts/bundle-macos.sh lanbridge-macos-universal.dmg
 
       - name: Check the disk image
@@ -69,11 +106,38 @@ jobs:
           path: lanbridge-macos-universal.dmg
           if-no-files-found: error
 
+  # A signature that verifies is not the same as an app macOS agrees to run,
+  # so the finished app is started once, as a user would start it.
+  launch:
+    needs: bundle
+    runs-on: macos-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: lanbridge-macos-universal
+      - name: Start the app and see that it stays up
+        run: |
+          set -euo pipefail
+          mount="$(mktemp -d)"
+          hdiutil attach lanbridge-macos-universal.dmg -nobrowse -readonly -mountpoint "$mount"
+          cp -R "$mount/LanBridge.app" "$RUNNER_TEMP/LanBridge.app"
+          hdiutil detach "$mount"
+          LANBRIDGE_CONFIG_DIR="$RUNNER_TEMP/lanbridge-settings" "$RUNNER_TEMP/LanBridge.app/Contents/MacOS/lanbridge" &
+          pid=$!
+          sleep 10
+          if ! kill -0 "$pid" 2>/dev/null; then
+            wait "$pid" || echo "the app exited with status $?"
+            exit 1
+          fi
+          # It got as far as creating its settings, so it really started.
+          test -f "$RUNNER_TEMP/lanbridge-settings/settings.conf"
+          kill "$pid"
+
   # Kept apart from the build so the token that can write to the repository
   # never runs alongside build scripts or dependencies.
   publish:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: build
+    needs: [bundle, launch]
     runs-on: ubuntu-latest
     permissions:
       contents: write
