@@ -30,6 +30,7 @@ const base = {
   address: '192.168.1.20',
   discoveryError: null,
   inputError: null,
+  checkUpdates: false,
   pairing: null,
   pairingNotice: null,
   peers: [],
@@ -107,6 +108,14 @@ async function invoke(command, args = {}) {
         ...state,
         peers: state.peers.map((p) => (p.id === args.id ? { ...p, peerEdge: args.peerEdge } : p)),
       });
+    case 'set_check_updates':
+      return change({ ...state, checkUpdates: args.on });
+    case 'check_update':
+      await new Promise((r) => setTimeout(r, 400));
+      return { current: 'dev', latest: 'abc1234', available: true };
+    case 'download_update':
+      await new Promise((r) => setTimeout(r, 600));
+      return 'C:\\Users\\you\\Downloads\\lanbridge-windows-x64-abc1234.exe';
     case 'unpair':
       return change({ ...state, peers: state.peers.filter((p) => p.id !== args.id) });
     case 'pair_with':

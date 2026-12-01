@@ -23,6 +23,9 @@ const ui = {
   dragging: false,
   /** The arrangement just chosen, shown until the app confirms it. */
   pendingEdge: null,
+  /** Update check: {state: 'idle'|'checking'|'current'|'available'|'downloading'|'downloaded'|'error', latest, path, error}. */
+  update: { state: 'idle' },
+  checkedAtLaunch: false,
 };
 
 let invoke;
@@ -38,6 +41,10 @@ const api = {
   setRole: (id, localControls) => invoke('set_role', { id, localControls }),
   /** `peerEdge`: the side of this screen the other machine sits on. */
   setLayout: (id, peerEdge) => invoke('set_layout', { id, peerEdge }),
+  setCheckUpdates: (on) => invoke('set_check_updates', { on }),
+  checkUpdate: () => invoke('check_update'),
+  downloadUpdate: () => invoke('download_update'),
+  showDownload: (path) => invoke('show_download', { path }),
   permissions: () => invoke('permissions'),
   requestPermission: (permission) => invoke('request_permission', { permission }),
   openPermissionSettings: (permission) => invoke('open_permission_settings', { permission }),
@@ -50,6 +57,7 @@ function h(tag, props, ...children) {
     if (value === false || value === null || value === undefined) continue;
     if (key === 'class') el.className = value;
     else if (key === 'value') el.value = value;
+    else if (key === 'checked') el.checked = value === true;
     else if (key.startsWith('on')) el.addEventListener(key.slice(2), value);
     else el.setAttribute(key, value === true ? '' : value);
   }
@@ -137,6 +145,85 @@ async function grant(permission) {
   // the list; opening the pane covers every later time.
   await api.requestPermission(permission);
   await api.openPermissionSettings(permission);
+}
+
+// ---- Updates ----
+
+async function checkUpdate() {
+  ui.update = { state: 'checking' };
+  render();
+  try {
+    const info = await api.checkUpdate();
+    ui.update = { state: info.available ? 'available' : 'current', latest: info.latest };
+  } catch (error) {
+    ui.update = { state: 'error', error: message(error) };
+  }
+  render();
+}
+
+async function downloadUpdate() {
+  const latest = ui.update.latest;
+  ui.update = { state: 'downloading', latest };
+  render();
+  try {
+    ui.update = { state: 'downloaded', latest, path: await api.downloadUpdate() };
+  } catch (error) {
+    ui.update = { state: 'error', error: message(error) };
+  }
+  render();
+}
+
+function updatesPane() {
+  const u = ui.update;
+  const busy = u.state === 'checking' || u.state === 'downloading';
+  let status = null;
+  if (u.state === 'checking') status = h('p', { class: 'label' }, 'Checking');
+  else if (u.state === 'current') status = h('p', null, h('span', { class: 'done' }, 'Up to date.'), ` Build ${u.latest} is the newest.`);
+  else if (u.state === 'available')
+    status = h(
+      'p',
+      { class: 'update-line' },
+      h('span', null, h('span', { class: 'notice' }, 'Update available.'), ` Build ${u.latest}.`),
+      h('button', { class: 'primary', onclick: downloadUpdate }, 'Download'),
+    );
+  else if (u.state === 'downloading') status = h('p', { class: 'label' }, `Downloading build ${u.latest}`);
+  else if (u.state === 'downloaded')
+    status = h(
+      'div',
+      { class: 'update-done' },
+      h('p', null, h('span', { class: 'done' }, 'Downloaded.'), ' Quit LanBridge, then open the new file in place of this one.'),
+      h('p', { class: 'caption selectable' }, u.path),
+      h('div', null, h('button', { onclick: () => api.showDownload(u.path) }, 'Show in folder')),
+    );
+  else if (u.state === 'error') status = h('p', { class: 'error' }, 'Failed: ', u.error);
+
+  return h(
+    'section',
+    { class: 'pane block' },
+    h('h2', null, 'Updates'),
+    h(
+      'div',
+      { class: 'update-line' },
+      h('span', null, `This is build ${ui.snap.build}.`),
+      h('button', { disabled: busy, onclick: checkUpdate }, 'Check for update'),
+    ),
+    status,
+    h(
+      'label',
+      { class: 'check' },
+      h('input', {
+        type: 'checkbox',
+        checked: ui.snap.checkUpdates,
+        onchange: (e) => api.setCheckUpdates(e.target.checked),
+      }),
+      'Check each time LanBridge opens',
+    ),
+    h(
+      'p',
+      { class: 'caption' },
+      'Checking contacts github.com; nothing else in LanBridge uses the internet. A download is saved to your Downloads folder and is never opened or installed for you.',
+    ),
+  );
 }
 
 // ---- Layout pane ----
@@ -502,7 +589,9 @@ function mainView() {
       snap.pairingNotice && h('p', null, h('span', { class: 'notice' }, 'Needs attention.'), ' ', snap.pairingNotice),
     ),
 
-    h('footer', { class: 'caption' }, `Build ${snap.build}. Closing this window quits LanBridge; nothing keeps running.`),
+    updatesPane(),
+
+    h('footer', { class: 'caption' }, 'Closing this window quits LanBridge; nothing keeps running.'),
   );
 }
 
@@ -611,7 +700,15 @@ function start() {
     render();
   });
   api.state().then(
-    (snap) => ((ui.snap = snap), render()),
+    (snap) => {
+      ui.snap = snap;
+      render();
+      // Only if the user has asked for it does opening the app reach out.
+      if (snap.checkUpdates && !ui.checkedAtLaunch) {
+        ui.checkedAtLaunch = true;
+        checkUpdate();
+      }
+    },
     (error) => ((ui.fatal = message(error)), render()),
   );
 

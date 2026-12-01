@@ -13,9 +13,12 @@ you run it.
   keyboard. Pair only your own machines.
 - **Copied text is shared.** While two machines are connected, text you
   copy on one is sent to the other's clipboard, passwords included.
-- **Local network only.** No account, no relay server, no telemetry, no
-  update check. The app ignores anything that does not come from a
-  local-network address.
+- **Local network only.** No account, no relay server, no telemetry. The
+  app ignores anything that does not come from a local-network address.
+- **The one exception is the update check,** which contacts github.com only
+  when you press the button or have switched on checking at launch (off by
+  default). It downloads a file to your Downloads folder and never opens or
+  installs it.
 - **Pairing** needs a six digit code read off the other screen. An attacker
   on your network gets one guess per attempt, each wrong guess changes the
   code, and five wrong guesses close pairing.
@@ -51,8 +54,9 @@ The rest of this page is the detail behind each point.
 9. [The window](#9-the-window)
 10. [Dependencies and supply chain](#10-dependencies-and-supply-chain)
 11. [Builds and distribution](#11-builds-and-distribution)
-12. [Known limits](#12-known-limits)
-13. [Reporting a problem](#13-reporting-a-problem)
+12. [Updates](#12-updates)
+13. [Known limits](#13-known-limits)
+14. [Reporting a problem](#14-reporting-a-problem)
 
 ## 1. What the app can do
 
@@ -114,8 +118,9 @@ clipboard before the machines connected is not sent.
 
 ## 3. Network exposure
 
-While the app is open it holds three sockets. It makes no other
-connections: nothing goes to the internet.
+While the app is open it holds three sockets. Apart from the update check
+described in [section 12](#12-updates), it makes no other connections and
+nothing goes to the internet.
 
 | Port | Protocol | Purpose | Who can reach it |
 |---|---|---|---|
@@ -271,9 +276,10 @@ The interface is plain HTML, CSS and JavaScript shown in the system web view
   network, including fonts.
 - The content security policy allows scripts, styles and fonts from the app
   itself only: no inline scripts, no `eval`, no remote origins.
-- The page can call ten commands in the app (read state, start or cancel
-  pairing, pair, connect, unpair, set role, and three for the macOS
-  permission screen) and subscribe to the state updates the app pushes.
+- The page can call fifteen commands in the app (read state, start or
+  cancel pairing, pair, connect, unpair, set role, set the screen
+  arrangement, four for updates, and three for the macOS permission screen)
+  and subscribe to the state updates the app pushes.
   Everything else in Tauri's built-in API is switched off, and the page has
   no file, shell or general network access.
 - Device names come from other machines. They are stripped of control
@@ -301,6 +307,9 @@ Together they bring in 35 crates, all of them cryptographic primitives from
 the RustCrypto and dalek projects or small helpers those need. Sockets,
 threads, discovery, the settings file and JSON output are written against
 the Rust standard library.
+
+**Updates:** no dependencies; the transfer is done by the operating
+system's own `curl`.
 
 **Input and clipboard:** no dependencies. The Windows and macOS calls for
 hooks, injection and the clipboard are declared by hand in
@@ -351,7 +360,42 @@ of this third-party code for lanbridge's sake.
   app's signature. Because an unsigned build's signature changes every time,
   macOS may ask again after each update.
 
-## 12. Known limits
+## 12. Updates
+
+The app can tell you a newer build exists and fetch it. It does nothing
+else: no automatic installation, no background checking.
+
+- **When it runs.** Only when you press **Check for update** or
+  **Download**, or at launch if you have ticked "Check each time LanBridge
+  opens". That box is off by default, so an untouched install never
+  contacts the internet.
+- **What it contacts.** `github.com` and the host GitHub redirects release
+  downloads to, over HTTPS only. A check fetches a 41 byte file naming the
+  commit the release was built from; a download fetches the app. GitHub
+  sees your IP address and that something requested those files. Nothing
+  about you or your machines is sent.
+- **How.** By running the `curl` that ships with Windows and macOS, by its
+  full system path, restricted to HTTPS including after redirects. This
+  keeps a TLS implementation out of the app and uses the operating system's
+  certificate store.
+- **What happens to the download.** It is saved to your Downloads folder
+  under a name that includes its build id, for example
+  `lanbridge-windows-x64-29fbc8b.exe`. The app never opens, runs or
+  installs it. You quit LanBridge and put the new file in place of the old
+  one yourself.
+- **What it does not verify.** The builds are unsigned and the check is "is
+  the release different from what I am running". A download is exactly as
+  trustworthy as this repository's release: if the GitHub account or its
+  build workflow were compromised, the updater would fetch the compromised
+  build, the same as a manual download would. Because nothing is installed
+  automatically, you still decide whether to run it.
+- **A side effect.** Files fetched this way do not carry the "downloaded
+  from the internet" mark that browsers add, so Windows SmartScreen and
+  macOS Gatekeeper do not show their first-launch warning for them.
+
+Code: [`crates/lb-core/src/update.rs`](crates/lb-core/src/update.rs).
+
+## 13. Known limits
 
 - **Timing is visible.** Encryption hides what is typed, not when. Someone
   watching the network can see the rhythm of activity.
@@ -372,7 +416,7 @@ of this third-party code for lanbridge's sake.
   but how they are put together here has only been reviewed by its author
   and tested by the suite in this repository.
 
-## 13. Reporting a problem
+## 14. Reporting a problem
 
 Open an issue on this repository. If the details should not be public yet,
 say so in the issue and leave them out, and a private way to share them will

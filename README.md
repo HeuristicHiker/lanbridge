@@ -96,6 +96,21 @@ round.
 
 Text you copy on one machine can be pasted on the other.
 
+## Updating
+
+The **Updates** pane at the bottom of the window shows the build you are
+running. **Check for update** asks GitHub whether a newer one exists, and
+**Download** saves it to your Downloads folder. Nothing is installed for
+you:
+
+- **Windows:** quit LanBridge and run the new `.exe` in place of the old one.
+- **macOS:** quit LanBridge, open the new `.dmg` and drag LanBridge into
+  Applications, replacing the old one. macOS may then ask for Accessibility
+  and Input Monitoring again (see above).
+
+Both machines should run the same build. Checking at launch is off unless
+you tick the box; with it off, the app never contacts the internet.
+
 ## What it leaves on your machine
 
 Nothing that runs. The app is one ordinary user process, plus on Windows the
@@ -131,7 +146,7 @@ To remove lanbridge completely, delete the app and those folders.
   some mesh systems isolate devices from each other, which blocks both
   discovery and connection. VPN addresses are not treated as local.
 
-More in [SECURITY.md](SECURITY.md#12-known-limits).
+More in [SECURITY.md](SECURITY.md#13-known-limits).
 
 ## Building from source
 

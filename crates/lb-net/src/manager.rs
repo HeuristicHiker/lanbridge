@@ -79,6 +79,8 @@ pub struct Snapshot {
     /// Set when keyboard and mouse sharing cannot work on this machine, with
     /// the reason.
     pub input_error: Option<String>,
+    /// Whether the user has asked for an update check each time the app opens.
+    pub check_updates: bool,
     pub pairing: Option<PairingView>,
     /// Something the user should know about the last pairing attempt.
     pub pairing_notice: Option<String>,
@@ -226,6 +228,7 @@ impl Net {
             address: None,
             discovery_error: None,
             input_error: None,
+            check_updates: config.check_updates,
             pairing: None,
             pairing_notice: None,
             peers: Vec::new(),
@@ -459,6 +462,16 @@ impl Net {
         self.inner.publish();
     }
 
+    /// Remembers whether to check for a newer build each time the app opens.
+    pub fn set_check_updates(&self, on: bool) {
+        {
+            let mut st = self.inner.lock();
+            st.config.check_updates = on;
+            self.inner.save(&st);
+        }
+        self.inner.publish();
+    }
+
     /// Shows in the UI why input sharing cannot work here, or clears it.
     pub fn set_input_error(&self, error: Option<String>) {
         self.inner.lock().input_error = error;
@@ -512,6 +525,7 @@ impl Snapshot {
         json_opt(&mut o, "address", self.address.as_deref());
         json_opt(&mut o, "discoveryError", self.discovery_error.as_deref());
         json_opt(&mut o, "inputError", self.input_error.as_deref());
+        json_raw(&mut o, "checkUpdates", if self.check_updates { "true" } else { "false" });
         match &self.pairing {
             Some(p) => {
                 let mut inner = String::from("{");
@@ -713,6 +727,7 @@ impl Inner {
             address: st.address.clone(),
             discovery_error: st.discovery_error.clone(),
             input_error: st.input_error.clone(),
+            check_updates: st.config.check_updates,
             pairing: st.pairing.as_ref().map(|p| PairingView { code: p.code.clone(), expires_at_ms: p.expires_at_ms }),
             pairing_notice: st.pairing_notice.clone(),
             peers,
@@ -1270,6 +1285,7 @@ mod tests {
             address: Some("192.168.1.20".into()),
             discovery_error: None,
             input_error: None,
+            check_updates: false,
             pairing: Some(PairingView { code: "482913".into(), expires_at_ms: 1700000000000 }),
             pairing_notice: None,
             peers: vec![PeerView {
@@ -1290,7 +1306,7 @@ mod tests {
         let expected = format!(
             concat!(
                 r#"{{"deviceName":"PC \"one\"","fingerprint":"AAAA-BBBB-CCCC-DDDD","os":"windows","build":"dev","#,
-                r#""port":51234,"address":"192.168.1.20","discoveryError":null,"inputError":null,"#,
+                r#""port":51234,"address":"192.168.1.20","discoveryError":null,"inputError":null,"checkUpdates":false,"#,
                 r#""pairing":{{"code":"482913","expiresAtMs":1700000000000}},"pairingNotice":null,"#,
                 r#""peers":[{{"id":"{}","fingerprint":"1111-2222-3333-4444","name":"Mac","os":"macos","paired":true,"#,
                 r#""status":"connected","address":"192.168.1.42","latencyMs":1,"localControls":true,"#,

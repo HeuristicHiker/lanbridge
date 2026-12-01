@@ -5,6 +5,7 @@
 //!
 //! ```text
 //! port=53641
+//! check_updates=false
 //!
 //! [peer]
 //! key=5f0c...
@@ -53,6 +54,9 @@ pub(crate) struct Config {
     /// TCP port this machine listens on. Chosen at random on first run and
     /// kept, so a manually entered address keeps working. Zero means unset.
     pub port: u16,
+    /// Ask GitHub for a newer build each time the app opens. Off unless the
+    /// user turns it on: by default the app never contacts the internet.
+    pub check_updates: bool,
     pub peers: Vec<PeerConfig>,
 }
 
@@ -124,6 +128,7 @@ impl Config {
             let Some((key, value)) = line.split_once('=') else { continue };
             match (config.peers.last_mut(), key.trim()) {
                 (None, "port") => config.port = value.parse().unwrap_or(0),
+                (None, "check_updates") => config.check_updates = value == "true",
                 (Some(peer), "key") => peer.public_key = value.into(),
                 (Some(peer), "name") => peer.name = value.into(),
                 (Some(peer), "os") => peer.os = value.into(),
@@ -145,6 +150,7 @@ impl Config {
         let line = |v: &str| v.replace(['\r', '\n'], " ");
         let mut out = String::from("# lanbridge settings for this machine. Edit only while the app is closed.\n");
         out.push_str(&format!("port={}\n", self.port));
+        out.push_str(&format!("check_updates={}\n", self.check_updates));
         for peer in &self.peers {
             out.push_str("\n[peer]\n");
             out.push_str(&format!("key={}\n", line(&peer.public_key)));
@@ -167,6 +173,7 @@ mod tests {
     fn sample() -> Config {
         Config {
             port: 53641,
+            check_updates: true,
             peers: vec![
                 PeerConfig {
                     public_key: "ab".repeat(32),

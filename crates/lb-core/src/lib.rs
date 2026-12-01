@@ -15,6 +15,11 @@
 //!
 //! Everything runs on one thread fed by a single queue, so there is exactly
 //! one place where the state can change.
+//!
+//! [`update`] is separate from all of that: checking for and downloading a
+//! newer build, only when asked.
+
+pub mod update;
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError};

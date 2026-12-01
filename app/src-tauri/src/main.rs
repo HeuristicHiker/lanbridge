@@ -7,7 +7,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use lb_input::permissions::{self, Permission};
-use lb_core::Core;
+use lb_core::{update, Core};
 use lb_net::{InstanceLock, Net, Snapshot};
 use lb_proto::Edge;
 use serde_json::{json, Value};
@@ -86,6 +86,34 @@ fn set_layout(app: State<'_, App>, id: String, peer_edge: String) -> Result<(), 
 }
 
 #[tauri::command]
+fn set_check_updates(app: State<'_, App>, on: bool) -> Result<(), String> {
+    app.net()?.set_check_updates(on);
+    Ok(())
+}
+
+/// Asks the project's release which build it holds. This and
+/// `download_update` are the only things in the app that use the internet.
+#[tauri::command]
+async fn check_update() -> Result<Value, String> {
+    let info = tauri::async_runtime::spawn_blocking(|| update::check(env!("LANBRIDGE_BUILD")))
+        .await
+        .map_err(|e| e.to_string())??;
+    Ok(json!({ "current": info.current, "latest": info.latest, "available": info.available }))
+}
+
+/// Saves the newest build to the Downloads folder. It is not opened or run.
+#[tauri::command]
+async fn download_update() -> Result<String, String> {
+    let path = tauri::async_runtime::spawn_blocking(update::download).await.map_err(|e| e.to_string())??;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn show_download(path: String) {
+    update::reveal(std::path::Path::new(&path));
+}
+
+#[tauri::command]
 fn permissions() -> Value {
     let p = permissions::check();
     json!({ "required": p.required, "accessibility": p.accessibility, "inputMonitoring": p.input_monitoring })
@@ -156,6 +184,10 @@ fn main() {
             connect_to,
             set_role,
             set_layout,
+            set_check_updates,
+            check_update,
+            download_update,
+            show_download,
             permissions,
             request_permission,
             open_permission_settings,

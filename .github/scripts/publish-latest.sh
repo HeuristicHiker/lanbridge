@@ -5,6 +5,11 @@
 # file per platform. Each platform's workflow replaces only its own file, so
 # the two never overwrite each other.
 #
+# Beside each file goes `<file>.build`, holding the commit it was built
+# from. The app's update check reads that to see whether a newer build
+# exists. It is uploaded after the file itself, so it never names a build
+# that is not there yet.
+#
 # Usage: publish-latest.sh <file>     (needs GH_TOKEN, GITHUB_REPOSITORY, GITHUB_SHA)
 set -euo pipefail
 
@@ -23,5 +28,7 @@ if ! gh release view latest --repo "$repo" >/dev/null 2>&1; then
 fi
 
 gh release upload latest "$asset" --repo "$repo" --clobber
+printf '%s\n' "$GITHUB_SHA" > "$asset.build"
+gh release upload latest "$asset.build" --repo "$repo" --clobber
 gh release edit latest --repo "$repo" --notes-file .github/release-notes.md
 echo "Published $asset from ${GITHUB_SHA:0:7}"
