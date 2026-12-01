@@ -7,17 +7,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use lb_input::permissions::{self, Permission};
-use lb_net::{InstanceLock, Net, Options, Snapshot};
+use lb_core::Core;
+use lb_net::{InstanceLock, Net, Snapshot};
+use lb_proto::Edge;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 
-/// The network service, or why it could not start. The window opens either
-/// way so a startup failure is shown instead of the app silently not appearing.
-struct App(Result<Net, String>);
+/// The running core, or why it could not start. The window opens either way
+/// so a startup failure is shown instead of the app silently not appearing.
+struct App(Result<Core, String>);
 
 impl App {
     fn net(&self) -> Result<&Net, String> {
-        self.0.as_ref().map_err(Clone::clone)
+        self.0.as_ref().map(Core::net).map_err(Clone::clone)
     }
 }
 
@@ -77,6 +79,13 @@ fn set_role(app: State<'_, App>, id: String, local_controls: bool) -> Result<(),
 }
 
 #[tauri::command]
+fn set_layout(app: State<'_, App>, id: String, peer_edge: String) -> Result<(), String> {
+    let edge = Edge::parse(&peer_edge).ok_or("unknown edge")?;
+    app.net()?.set_layout(&id, edge);
+    Ok(())
+}
+
+#[tauri::command]
 fn permissions() -> Value {
     let p = permissions::check();
     json!({ "required": p.required, "accessibility": p.accessibility, "inputMonitoring": p.input_monitoring })
@@ -121,14 +130,13 @@ fn main() {
     let app = tauri::Builder::default()
         .setup(move |app| {
             let handle = app.handle().clone();
-            let started = Net::start(Options {
+            let started = Core::start(
                 dir,
-                build: env!("LANBRIDGE_BUILD").into(),
-                discovery: true,
-                on_activate: Some(Box::new(move || show_window(&handle))),
-            });
-            if let Ok(net) = &started {
-                let changes = net.subscribe();
+                env!("LANBRIDGE_BUILD").into(),
+                Some(Box::new(move || show_window(&handle))),
+            );
+            if let Ok(core) = &started {
+                let changes = core.net().subscribe();
                 let handle = app.handle().clone();
                 std::thread::spawn(move || {
                     for snapshot in changes {
@@ -147,6 +155,7 @@ fn main() {
             unpair,
             connect_to,
             set_role,
+            set_layout,
             permissions,
             request_permission,
             open_permission_settings,
@@ -156,8 +165,12 @@ fn main() {
 
     app.run(|handle, event| {
         if let RunEvent::Exit = event {
-            if let Some(Ok(net)) = handle.try_state::<App>().map(|app| app.0.clone()) {
-                net.shutdown();
+            // Hands back any captured input and removes every hook before
+            // the process ends.
+            if let Some(app) = handle.try_state::<App>() {
+                if let Ok(core) = &app.0 {
+                    core.shutdown();
+                }
             }
         }
     });

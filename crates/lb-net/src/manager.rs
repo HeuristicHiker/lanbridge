@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use lb_proto::{ConnKind, Hello, Message, Os, RoleClaim, MAGIC, PROTOCOL_VERSION};
+use lb_proto::{ConnKind, Edge, Hello, LayoutClaim, Message, Os, RoleClaim, MAGIC, PROTOCOL_VERSION};
 
 use crate::config::{Config, PeerConfig};
 use crate::discovery::{self, Discovery};
@@ -57,6 +57,10 @@ pub struct Options {
     /// Called when a second launch on this machine asks the running app to
     /// come to the front.
     pub on_activate: Option<Box<dyn Fn() + Send + Sync>>,
+    /// Called with the peer's id for every input and clipboard message a
+    /// connected peer sends. Runs on that connection's thread, so it must
+    /// hand the message on rather than do slow work.
+    pub on_message: Option<Box<dyn Fn(&str, Message) + Send + Sync>>,
 }
 
 /// Everything the UI shows, republished whenever any of it changes.
@@ -72,6 +76,9 @@ pub struct Snapshot {
     pub address: Option<String>,
     /// Set when this device cannot hear discovery broadcasts.
     pub discovery_error: Option<String>,
+    /// Set when keyboard and mouse sharing cannot work on this machine, with
+    /// the reason.
+    pub input_error: Option<String>,
     pub pairing: Option<PairingView>,
     /// Something the user should know about the last pairing attempt.
     pub pairing_notice: Option<String>,
@@ -99,6 +106,11 @@ pub struct PeerView {
     pub latency_ms: Option<u32>,
     /// True when this machine holds the keyboard and mouse.
     pub local_controls: bool,
+    /// The side of this machine's screen that the peer's screen touches.
+    pub peer_edge: &'static str,
+    /// `idle`, `controlling` (this machine's input is going to the peer) or
+    /// `controlled` (the peer's input is arriving here).
+    pub activity: &'static str,
     /// Why the last connection attempt was turned down, when it was not just
     /// the peer being unreachable.
     pub error: Option<String>,
@@ -117,6 +129,7 @@ struct Inner {
     build: String,
     port: u16,
     on_activate: Option<Box<dyn Fn() + Send + Sync>>,
+    on_message: Option<Box<dyn Fn(&str, Message) + Send + Sync>>,
     state: Mutex<State>,
     published: Mutex<Published>,
     discovery: Mutex<Option<Discovery>>,
@@ -143,6 +156,8 @@ struct State {
     errors: HashMap<String, String>,
     address: Option<String>,
     discovery_error: Option<String>,
+    input_error: Option<String>,
+    activity: HashMap<String, &'static str>,
     /// Set once shutdown starts, so nothing new connects while quitting.
     closing: bool,
 }
@@ -210,6 +225,7 @@ impl Net {
             port,
             address: None,
             discovery_error: None,
+            input_error: None,
             pairing: None,
             pairing_notice: None,
             peers: Vec::new(),
@@ -223,6 +239,7 @@ impl Net {
             build: opts.build,
             port,
             on_activate: opts.on_activate,
+            on_message: opts.on_message,
             state: Mutex::new(State { config, address: local_address(), ..State::default() }),
             published: Mutex::new(Published { last: first, subscribers: Vec::new() }),
             discovery: Mutex::new(None),
@@ -401,6 +418,53 @@ impl Net {
         self.inner.publish();
     }
 
+    /// Records how the two screens are arranged and tells the peer.
+    /// `peer_edge` is the side of this machine's screen the peer's touches.
+    pub fn set_layout(&self, id: &str, peer_edge: Edge) {
+        {
+            let mut st = self.inner.lock();
+            let Some(peer) = st.config.peer_mut(id) else { return };
+            if peer.peer_edge == peer_edge {
+                return;
+            }
+            peer.peer_edge = peer_edge;
+            peer.layout_counter += 1;
+            let claim = LayoutClaim { counter: peer.layout_counter, peer_edge };
+            if let Some(conn) = st.conns.get(id) {
+                let _ = conn.tx.send(SessionEvent::Send(Message::Layout(claim)));
+            }
+            self.inner.save(&st);
+        }
+        self.inner.publish();
+    }
+
+    /// Queues a message for a connected peer. Returns false if it is not
+    /// connected.
+    pub fn send(&self, id: &str, message: Message) -> bool {
+        let st = self.inner.lock();
+        st.conns.get(id).is_some_and(|conn| conn.tx.send(SessionEvent::Send(message)).is_ok())
+    }
+
+    /// Shows in the UI whether input is flowing to or from this peer:
+    /// `idle`, `controlling` or `controlled`.
+    pub fn set_activity(&self, id: &str, activity: &'static str) {
+        {
+            let mut st = self.inner.lock();
+            if activity == "idle" {
+                st.activity.remove(id);
+            } else {
+                st.activity.insert(id.to_string(), activity);
+            }
+        }
+        self.inner.publish();
+    }
+
+    /// Shows in the UI why input sharing cannot work here, or clears it.
+    pub fn set_input_error(&self, error: Option<String>) {
+        self.inner.lock().input_error = error;
+        self.inner.publish();
+    }
+
     /// Stops accepting and dialling, says goodbye to connected peers and
     /// tells the LAN this device is leaving. Safe to call more than once.
     pub fn shutdown(&self) {
@@ -447,6 +511,7 @@ impl Snapshot {
         json_raw(&mut o, "port", &self.port.to_string());
         json_opt(&mut o, "address", self.address.as_deref());
         json_opt(&mut o, "discoveryError", self.discovery_error.as_deref());
+        json_opt(&mut o, "inputError", self.input_error.as_deref());
         match &self.pairing {
             Some(p) => {
                 let mut inner = String::from("{");
@@ -470,6 +535,8 @@ impl Snapshot {
             json_opt(&mut peers, "address", p.address.as_deref());
             json_raw(&mut peers, "latencyMs", &p.latency_ms.map_or("null".into(), |ms| ms.to_string()));
             json_raw(&mut peers, "localControls", if p.local_controls { "true" } else { "false" });
+            json_str(&mut peers, "peerEdge", p.peer_edge);
+            json_str(&mut peers, "activity", p.activity);
             json_opt(&mut peers, "error", p.error.as_deref());
             close(&mut peers, '}');
             peers.push(',');
@@ -608,6 +675,8 @@ impl Inner {
                     address,
                     latency_ms: conn.and_then(|c| c.latency_ms),
                     local_controls: p.local_controls,
+                    peer_edge: p.peer_edge.as_str(),
+                    activity: conn.and_then(|_| st.activity.get(&p.public_key).copied()).unwrap_or("idle"),
                     error: st.errors.get(&p.public_key).cloned(),
                 }
             })
@@ -627,6 +696,8 @@ impl Inner {
                 address: Some(f.addr.to_string()),
                 latency_ms: None,
                 local_controls: false,
+                peer_edge: "right",
+                activity: "idle",
                 error: None,
             })
             .collect();
@@ -641,6 +712,7 @@ impl Inner {
             port: self.port,
             address: st.address.clone(),
             discovery_error: st.discovery_error.clone(),
+            input_error: st.input_error.clone(),
             pairing: st.pairing.as_ref().map(|p| PairingView { code: p.code.clone(), expires_at_ms: p.expires_at_ms }),
             pairing_notice: st.pairing_notice.clone(),
             peers,
@@ -674,9 +746,12 @@ impl Inner {
             name: clean_name(&paired.hello.name),
             os: paired.hello.os.as_str().into(),
             last_addr: last_addr.map(|a| a.to_string()),
-            // Both sides apply the same rule, so they start out agreeing.
+            // Both sides apply the same rules, so they start out agreeing:
+            // one controls, and their screens sit side by side.
             local_controls: self.my_id < id,
             role_counter: 0,
+            peer_edge: if self.my_id < id { Edge::Right } else { Edge::Left },
+            layout_counter: 0,
         });
         st.errors.remove(&id);
         st.config.save(&self.dir)?;
@@ -908,7 +983,11 @@ impl Inner {
                 peer.last_addr = Some(addr.to_string());
             }
             merge_role(peer, &self.my_id, handshake.hello.role);
+            let layout = LayoutClaim { counter: peer.layout_counter, peer_edge: peer.peer_edge };
             self.save(&st);
+            // The first thing each side sends is how it thinks the screens
+            // are arranged, so the two settle on one arrangement.
+            let _ = tx.send(SessionEvent::Send(Message::Layout(layout)));
 
             if let Some(existing) = st.conns.get(&peer_id) {
                 // Both sides dialled at once. Each keeps the connection
@@ -979,7 +1058,24 @@ impl Inner {
                         }
                         self.publish();
                     }
+                    Message::Layout(claim) => {
+                        {
+                            let mut st = self.lock();
+                            if let Some(peer) = st.config.peer_mut(&peer_id) {
+                                merge_layout(peer, &self.my_id, claim);
+                            }
+                            self.save(&st);
+                        }
+                        self.publish();
+                    }
                     Message::Bye => break,
+                    // Input and clipboard traffic belongs to whoever is
+                    // driving the keyboard, mouse and clipboard.
+                    other => {
+                        if let Some(deliver) = &self.on_message {
+                            deliver(&peer_id, other);
+                        }
+                    }
                 },
                 // A read error (including the silence timeout), a
                 // replacement connection, or every sender gone.
@@ -1003,6 +1099,7 @@ impl Inner {
             let mut st = self.lock();
             if st.conns.get(&peer_id).is_some_and(|c| c.conn_id == conn_id) {
                 st.conns.remove(&peer_id);
+                st.activity.remove(&peer_id);
             }
         }
         self.publish();
@@ -1019,6 +1116,21 @@ fn merge_role(peer: &mut PeerConfig, my_id: &str, claim: RoleClaim) {
         peer.local_controls = !claim.sender_controls;
     } else if claim.counter == peer.role_counter && peer.local_controls == claim.sender_controls {
         peer.local_controls = my_id < peer.public_key.as_str();
+    }
+}
+
+/// The same for the screen arrangement. The claim names the side of the
+/// *sender's* screen that this machine touches, so this machine's view is
+/// the opposite side.
+fn merge_layout(peer: &mut PeerConfig, my_id: &str, claim: LayoutClaim) {
+    let theirs = claim.peer_edge.opposite();
+    if claim.counter > peer.layout_counter {
+        peer.layout_counter = claim.counter;
+        peer.peer_edge = theirs;
+    } else if claim.counter == peer.layout_counter && peer.peer_edge != theirs && my_id > peer.public_key.as_str() {
+        // Equally old and different: the device with the smaller key keeps
+        // its arrangement and the other adopts it.
+        peer.peer_edge = theirs;
     }
 }
 
@@ -1116,6 +1228,31 @@ mod tests {
     }
 
     #[test]
+    fn a_newer_arrangement_from_the_peer_is_mirrored() {
+        let mut p = peer("bb", true, 0);
+        merge_layout(&mut p, "aa", LayoutClaim { counter: 2, peer_edge: Edge::Top });
+        assert_eq!(p.peer_edge, Edge::Bottom);
+        assert_eq!(p.layout_counter, 2);
+        merge_layout(&mut p, "aa", LayoutClaim { counter: 1, peer_edge: Edge::Left });
+        assert_eq!(p.peer_edge, Edge::Bottom, "an older arrangement is ignored");
+    }
+
+    #[test]
+    fn equally_old_conflicting_arrangements_converge() {
+        // "aa" thinks "bb" is above it; "bb" thinks "aa" is to its left.
+        let mut on_a = PeerConfig { peer_edge: Edge::Top, ..peer("bb", true, 0) };
+        let mut on_b = PeerConfig { peer_edge: Edge::Left, ..peer("aa", false, 0) };
+        let (from_a, from_b) = (
+            LayoutClaim { counter: 0, peer_edge: on_a.peer_edge },
+            LayoutClaim { counter: 0, peer_edge: on_b.peer_edge },
+        );
+        merge_layout(&mut on_a, "aa", from_b);
+        merge_layout(&mut on_b, "bb", from_a);
+        assert_eq!(on_a.peer_edge, Edge::Top, "the smaller key keeps its arrangement");
+        assert_eq!(on_b.peer_edge, Edge::Bottom, "and the other mirrors it");
+    }
+
+    #[test]
     fn json_strings_cannot_break_out() {
         assert_eq!(json_quote("plain"), "\"plain\"");
         assert_eq!(json_quote("a\"b\\c"), "\"a\\\"b\\\\c\"");
@@ -1132,6 +1269,7 @@ mod tests {
             port: 51234,
             address: Some("192.168.1.20".into()),
             discovery_error: None,
+            input_error: None,
             pairing: Some(PairingView { code: "482913".into(), expires_at_ms: 1700000000000 }),
             pairing_notice: None,
             peers: vec![PeerView {
@@ -1144,16 +1282,19 @@ mod tests {
                 address: Some("192.168.1.42".into()),
                 latency_ms: Some(1),
                 local_controls: true,
+                peer_edge: "right",
+                activity: "idle",
                 error: None,
             }],
         };
         let expected = format!(
             concat!(
                 r#"{{"deviceName":"PC \"one\"","fingerprint":"AAAA-BBBB-CCCC-DDDD","os":"windows","build":"dev","#,
-                r#""port":51234,"address":"192.168.1.20","discoveryError":null,"#,
+                r#""port":51234,"address":"192.168.1.20","discoveryError":null,"inputError":null,"#,
                 r#""pairing":{{"code":"482913","expiresAtMs":1700000000000}},"pairingNotice":null,"#,
                 r#""peers":[{{"id":"{}","fingerprint":"1111-2222-3333-4444","name":"Mac","os":"macos","paired":true,"#,
-                r#""status":"connected","address":"192.168.1.42","latencyMs":1,"localControls":true,"error":null}}]}}"#
+                r#""status":"connected","address":"192.168.1.42","latencyMs":1,"localControls":true,"#,
+                r#""peerEdge":"right","activity":"idle","error":null}}]}}"#
             ),
             "ab".repeat(32)
         );

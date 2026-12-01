@@ -22,7 +22,7 @@ impl Device {
     }
 
     fn start_in(dir: PathBuf) -> Device {
-        let net = Net::start(Options { dir: dir.clone(), build: "test".into(), discovery: false, on_activate: None }).unwrap();
+        let net = Net::start(Options { dir: dir.clone(), build: "test".into(), discovery: false, on_activate: None, on_message: None }).unwrap();
         let changes = net.subscribe();
         Device { net, changes, dir }
     }
@@ -243,6 +243,7 @@ fn a_second_launch_asks_the_running_copy_to_show_itself() {
         build: "test".into(),
         discovery: false,
         on_activate: Some(Box::new(move || activated.send(()).unwrap())),
+        on_message: None,
     })
     .unwrap();
     assert!(lb_net::activate_running(&dir));
@@ -252,4 +253,69 @@ fn a_second_launch_asks_the_running_copy_to_show_itself() {
     drop(lock);
     assert!(lb_net::InstanceLock::acquire(&dir).unwrap().is_some(), "the lock is free once the first copy is gone");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_screen_arrangement_is_mirrored_on_the_other_device() {
+    use lb_proto::Edge;
+    let (a, b) = paired_pair();
+    let peer_on_a = a.net.snapshot().peers[0].id.clone();
+    let peer_on_b = b.net.snapshot().peers[0].id.clone();
+
+    // They start out side by side, each on the opposite side of the other.
+    let sides = [a.net.snapshot().peers[0].peer_edge, b.net.snapshot().peers[0].peer_edge];
+    assert!(sides == ["right", "left"] || sides == ["left", "right"], "{sides:?}");
+
+    a.net.set_layout(&peer_on_a, Edge::Top);
+    b.until("b sees a below it", |s| s.peers[0].peer_edge == "bottom");
+    b.net.set_layout(&peer_on_b, Edge::Right);
+    a.until("a sees b to its left", |s| s.peers[0].peer_edge == "left");
+
+    cleanup([a, b]);
+}
+
+#[test]
+fn input_messages_reach_the_other_device_in_order() {
+    use lb_proto::Message;
+    let dir = |name: &str| {
+        let mut suffix = [0u8; 8];
+        getrandom::fill(&mut suffix).unwrap();
+        std::env::temp_dir().join(format!("lanbridge-test-{name}-{}", u64::from_le_bytes(suffix)))
+    };
+    let (received, inbox) = std::sync::mpsc::channel();
+    let a = Device::start("a");
+    let b_dir = dir("b");
+    let b_net = Net::start(Options {
+        dir: b_dir.clone(),
+        build: "test".into(),
+        discovery: false,
+        on_activate: None,
+        on_message: Some(Box::new(move |_from, message| received.send(message).unwrap())),
+    })
+    .unwrap();
+    let b = Device { changes: b_net.subscribe(), net: b_net, dir: b_dir };
+
+    b.net.start_pairing();
+    a.net.pair_with(&b.addr(), &b.code()).unwrap();
+    let on_a = a.until("a connected", connected);
+    b.until("b connected", connected);
+    let b_id = on_a.peers[0].id.clone();
+
+    assert!(!a.net.send("not a peer", Message::Leave));
+    let sent = vec![
+        Message::Enter { pos: 1234, centre: false },
+        Message::MouseMove { dx: 5, dy: -3 },
+        Message::Key { usage: 4, down: true },
+        Message::Key { usage: 4, down: false },
+        Message::Leave,
+    ];
+    for message in &sent {
+        assert!(a.net.send(&b_id, message.clone()));
+    }
+    let got: Vec<Message> = (0..sent.len()).map(|_| inbox.recv_timeout(Duration::from_secs(5)).unwrap()).collect();
+    assert_eq!(got, sent);
+
+    a.net.set_activity(&b_id, "controlling");
+    assert_eq!(a.net.snapshot().peers[0].activity, "controlling");
+    cleanup([a, b]);
 }

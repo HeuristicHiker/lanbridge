@@ -13,6 +13,8 @@
 //! last_addr=192.168.1.42:50911
 //! local_controls=false
 //! role_counter=3
+//! peer_edge=right
+//! layout_counter=1
 //! ```
 //!
 //! A value runs to the end of its line, so it may contain `=` or `#`. Lines
@@ -21,6 +23,8 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+
+use lb_proto::Edge;
 
 const FILE: &str = "settings.conf";
 
@@ -52,7 +56,7 @@ pub(crate) struct Config {
     pub peers: Vec<PeerConfig>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PeerConfig {
     /// The peer's public key in hex. This is what "paired" means.
     pub public_key: String,
@@ -63,6 +67,24 @@ pub(crate) struct PeerConfig {
     /// True when this machine holds the keyboard and mouse.
     pub local_controls: bool,
     pub role_counter: u64,
+    /// The side of this machine's screen that the peer's screen touches.
+    pub peer_edge: Edge,
+    pub layout_counter: u64,
+}
+
+impl Default for PeerConfig {
+    fn default() -> Self {
+        PeerConfig {
+            public_key: String::new(),
+            name: String::new(),
+            os: String::new(),
+            last_addr: None,
+            local_controls: false,
+            role_counter: 0,
+            peer_edge: Edge::Right,
+            layout_counter: 0,
+        }
+    }
 }
 
 impl Config {
@@ -108,6 +130,8 @@ impl Config {
                 (Some(peer), "last_addr") => peer.last_addr = Some(value.into()).filter(|v: &String| !v.is_empty()),
                 (Some(peer), "local_controls") => peer.local_controls = value == "true",
                 (Some(peer), "role_counter") => peer.role_counter = value.parse().unwrap_or(0),
+                (Some(peer), "peer_edge") => peer.peer_edge = Edge::parse(value).unwrap_or(Edge::Right),
+                (Some(peer), "layout_counter") => peer.layout_counter = value.parse().unwrap_or(0),
                 _ => {}
             }
         }
@@ -129,6 +153,8 @@ impl Config {
             out.push_str(&format!("last_addr={}\n", line(peer.last_addr.as_deref().unwrap_or(""))));
             out.push_str(&format!("local_controls={}\n", peer.local_controls));
             out.push_str(&format!("role_counter={}\n", peer.role_counter));
+            out.push_str(&format!("peer_edge={}\n", peer.peer_edge.as_str()));
+            out.push_str(&format!("layout_counter={}\n", peer.layout_counter));
         }
         out
     }
@@ -149,6 +175,8 @@ mod tests {
                     last_addr: Some("192.168.1.42:50911".into()),
                     local_controls: true,
                     role_counter: 7,
+                    peer_edge: Edge::Top,
+                    layout_counter: 4,
                 },
                 PeerConfig { public_key: "cd".repeat(32), name: "Other".into(), os: "windows".into(), ..PeerConfig::default() },
             ],

@@ -35,7 +35,7 @@ fn main() {
     }
     let dir = dir.expect("--dir is required");
 
-    let net = Net::start(Options { dir, build: "probe".into(), discovery: true, on_activate: None }).expect("network service starts");
+    let net = Net::start(Options { dir, build: "probe".into(), discovery: true, on_activate: None, on_message: None }).expect("network service starts");
     let changes = net.subscribe();
     if show_code.is_some() {
         net.start_pairing();

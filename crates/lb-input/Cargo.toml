@@ -1,11 +1,12 @@
 [package]
 name = "lb-input"
-description = "lanbridge input layer: OS permission checks now, capture and injection next"
+description = "lanbridge input layer: keyboard and mouse capture and injection, clipboard, macOS permission checks"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
-# No dependencies: the operating system calls this crate needs are declared
-# by hand next to where they are used.
+# No third-party dependencies: the operating system calls this crate needs
+# are declared by hand next to where they are used.
 [dependencies]
+lb-proto.workspace = true

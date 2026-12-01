@@ -4,6 +4,7 @@ members = [
     "crates/lb-proto",
     "crates/lb-net",
     "crates/lb-input",
+    "crates/lb-core",
     "app/src-tauri",
 ]
 
@@ -17,6 +18,7 @@ repository = "https://github.com/HeuristicHiker/lanbridge"
 lb-proto = { path = "crates/lb-proto" }
 lb-net = { path = "crates/lb-net" }
 lb-input = { path = "crates/lb-input" }
+lb-core = { path = "crates/lb-core" }
 
 [profile.release]
 lto = "thin"

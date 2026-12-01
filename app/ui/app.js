@@ -19,6 +19,10 @@ const ui = {
   busy: false,
   formError: null,
   confirmingUnpair: null,
+  /** True while the other machine's box is being dragged in the layout pane. */
+  dragging: false,
+  /** The arrangement just chosen, shown until the app confirms it. */
+  pendingEdge: null,
 };
 
 let invoke;
@@ -32,6 +36,8 @@ const api = {
   unpair: (id) => invoke('unpair', { id }),
   connectTo: (address) => invoke('connect_to', { address }),
   setRole: (id, localControls) => invoke('set_role', { id, localControls }),
+  /** `peerEdge`: the side of this screen the other machine sits on. */
+  setLayout: (id, peerEdge) => invoke('set_layout', { id, peerEdge }),
   permissions: () => invoke('permissions'),
   requestPermission: (permission) => invoke('request_permission', { permission }),
   openPermissionSettings: (permission) => invoke('open_permission_settings', { permission }),
@@ -131,6 +137,97 @@ async function grant(permission) {
   // the list; opening the pane covers every later time.
   await api.requestPermission(permission);
   await api.openPermissionSettings(permission);
+}
+
+// ---- Layout pane ----
+
+const EDGES = ['left', 'right', 'top', 'bottom'];
+
+function placePeer(peer, edge) {
+  ui.pendingEdge = edge;
+  api.setLayout(peer.id, edge);
+  render();
+}
+
+/** Which side of the stage's centre a point is on. */
+function sideOf(stage, x, y) {
+  const box = stage.getBoundingClientRect();
+  const dx = (x - (box.left + box.width / 2)) / box.width;
+  const dy = (y - (box.top + box.height / 2)) / box.height;
+  if (Math.abs(dx) >= Math.abs(dy)) return dx < 0 ? 'left' : 'right';
+  return dy < 0 ? 'top' : 'bottom';
+}
+
+/** Lets the other machine's box be dragged to a side of this one. */
+function startDrag(event, peer) {
+  const box = event.currentTarget;
+  const stage = box.parentElement;
+  const startX = event.clientX;
+  const startY = event.clientY;
+  ui.dragging = true;
+  box.setPointerCapture(event.pointerId);
+  box.classList.add('dragging');
+
+  const mark = (edge) => {
+    for (const slot of stage.querySelectorAll('.slot')) slot.classList.toggle('target', slot.dataset.edge === edge);
+  };
+  const move = (e) => {
+    box.style.transform = `translate(${e.clientX - startX}px, ${e.clientY - startY}px)`;
+    mark(sideOf(stage, e.clientX, e.clientY));
+  };
+  const finish = (e, dropped) => {
+    box.removeEventListener('pointermove', move);
+    box.removeEventListener('pointerup', up);
+    box.removeEventListener('pointercancel', cancel);
+    ui.dragging = false;
+    // A press without movement is a click, not a drag.
+    const moved = Math.hypot(e.clientX - startX, e.clientY - startY) > 6;
+    if (dropped && moved) placePeer(peer, sideOf(stage, e.clientX, e.clientY));
+    else render();
+  };
+  const up = (e) => finish(e, true);
+  const cancel = (e) => finish(e, false);
+  box.addEventListener('pointermove', move);
+  box.addEventListener('pointerup', up);
+  box.addEventListener('pointercancel', cancel);
+}
+
+function layoutPane(peer) {
+  const edge = ui.pendingEdge || peer.peerEdge;
+  const mac = ui.snap.os === 'macos';
+  const chord = mac ? 'Control+Option+Shift' : 'Ctrl+Alt+Shift';
+  return h(
+    'section',
+    { class: 'pane block' },
+    h('h2', null, 'Screen arrangement'),
+    h(
+      'div',
+      { class: 'stage' },
+      EDGES.map((side) =>
+        h('button', {
+          class: side === edge ? `slot ${side} taken` : `slot ${side}`,
+          'data-edge': side,
+          'aria-label': `Place ${peer.name} on the ${side}`,
+          'aria-pressed': String(side === edge),
+          onclick: () => placePeer(peer, side),
+        }),
+      ),
+      h('div', { class: 'screen me' }, 'This device'),
+      h(
+        'div',
+        { class: `screen peer ${edge}`, title: 'Drag to rearrange', onpointerdown: (e) => startDrag(e, peer) },
+        peer.name,
+      ),
+    ),
+    h(
+      'p',
+      { class: 'caption' },
+      `Drag ${peer.name} to the side of this screen it sits on. `,
+      peer.localControls
+        ? `Push the pointer off the ${edge} edge to cross over. ${chord}+Space switches without the mouse; ${chord}+Esc always brings input back here.`
+        : `When ${peer.name} pushes its pointer across, its keyboard and mouse work here.`,
+    ),
+  );
 }
 
 // ---- Views ----
@@ -269,7 +366,13 @@ function mainView() {
   let status = 'No device paired';
   if (linked) {
     const ms = linked.latencyMs;
-    status = ms === null ? 'Connected' : `Connected · ${ms < 1 ? '<1' : ms} ms`;
+    const what =
+      linked.activity === 'controlling'
+        ? `Controlling ${linked.name}`
+        : linked.activity === 'controlled'
+          ? `Controlled by ${linked.name}`
+          : 'Connected';
+    status = ms === null ? what : `${what} · ${ms < 1 ? '<1' : ms} ms`;
   } else if (focus) {
     status = focus.status === 'connecting' ? 'Connecting' : 'Searching the network';
   }
@@ -300,6 +403,8 @@ function mainView() {
         { class: 'banner' },
         h('span', null, h('span', { class: 'notice' }, 'Needs attention.'), ' ', snap.discoveryError),
       ),
+    snap.inputError &&
+      h('p', { class: 'banner' }, h('span', null, h('span', { class: 'notice' }, 'Needs attention.'), ' ', snap.inputError)),
 
     linked &&
       h(
@@ -323,10 +428,13 @@ function mainView() {
         h(
           'p',
           { class: 'caption' },
-          h('span', { class: 'notice' }, 'Preview build.'),
-          ' The machines connect and keep this choice in sync, but input is not shared yet.',
+          linked.localControls
+            ? `The keyboard and mouse plugged into this machine are the ones in use.`
+            : `The keyboard and mouse plugged into ${linked.name} are the ones in use.`,
         ),
       ),
+
+    linked && layoutPane(linked),
 
     h(
       'section',
@@ -474,6 +582,8 @@ function view() {
 
 /** Redraws the window, keeping the focused field, its caret and the scroll position. */
 function render() {
+  // Redrawing would pull the box out from under the pointer mid-drag.
+  if (ui.dragging) return;
   const root = document.getElementById('app');
   const active = document.activeElement;
   const focusKey = active && active.dataset ? active.dataset.focus : null;
@@ -496,6 +606,8 @@ function start() {
   invoke = window.__TAURI__.core.invoke;
   window.__TAURI__.event.listen('state', (event) => {
     ui.snap = event.payload;
+    // The app has the last word on the arrangement.
+    ui.pendingEdge = null;
     render();
   });
   api.state().then(

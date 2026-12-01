@@ -4,9 +4,9 @@ Share one keyboard, mouse and clipboard between a Windows PC and a Mac on the
 same network. No service, no driver, nothing that starts at boot: you open it
 on each machine when you want it, and quitting it leaves nothing running.
 
-> **Status: preview (milestone 1a).** The two machines find each other, pair
-> and hold an encrypted connection. Keyboard, mouse and clipboard sharing are
-> the next milestone and are **not active yet**.
+> **Status: preview (milestone 1).** The two machines find each other, pair,
+> and share keyboard, mouse and text clipboard over an encrypted connection.
+> The macOS side has had far less testing than the Windows side.
 
 **Security:** this tool is built to control a computer, so read
 [SECURITY.md](SECURITY.md). It starts with a short summary.
@@ -71,6 +71,31 @@ If a machine does not appear, choose **Pair by address** and type the address
 shown under **This device** on the other machine, for example
 `192.168.1.20:51234`.
 
+### Sharing the keyboard and mouse
+
+Once connected, the window shows two more panes. They stay in sync between
+the machines, so you can set them on either one.
+
+- **Keyboard and mouse belong to** picks the *controller*: the machine whose
+  physical keyboard and mouse you are using.
+- **Screen arrangement** shows the two screens. Drag the other machine to
+  the left, right, top or bottom of this one to match your desk.
+
+Then, on the controller, push the pointer off the edge the other screen sits
+on. It appears on the other machine and the keyboard follows it. Push it
+back across the same edge to return.
+
+| | Windows keyboard | Mac keyboard |
+|---|---|---|
+| Switch machines without the mouse | Ctrl+Alt+Shift+Space | Control+Option+Shift+Space |
+| Always bring input back to this machine | Ctrl+Alt+Shift+Esc | Control+Option+Shift+Esc |
+
+Keys are sent by position, so each machine types with its own keyboard
+layout. The Windows key acts as Command and Alt as Option, and the other way
+round.
+
+Text you copy on one machine can be pasted on the other.
+
 ## What it leaves on your machine
 
 Nothing that runs. The app is one ordinary user process, plus on Windows the
@@ -96,6 +121,11 @@ To remove lanbridge completely, delete the app and those folders.
   (or similar) is running. Injected input is exactly what anti-cheat looks
   for. Quitting lanbridge is enough to be clean: it leaves no service, driver
   or hook behind.
+- **The pointer stays visible on the controller.** While you are working on
+  the other machine, the controller's pointer waits at the edge it left by.
+- **Several monitors.** The edge that crosses over is the outer edge of the
+  whole desktop on that side.
+- **Caps Lock** pressed on a Windows keyboard does not toggle on the Mac.
 - **Unsigned builds.** See the first-launch steps above.
 - **Same network.** Both machines must be on the same LAN. Guest Wi-Fi and
   some mesh systems isolate devices from each other, which blocks both
@@ -117,9 +147,10 @@ On macOS, [`bundle-macos.sh`](.github/scripts/bundle-macos.sh) turns the
 binaries into a signed `.app` inside a `.dmg`; the
 [workflow](.github/workflows/macos.yml) shows the exact steps.
 
-`cargo run -p lb-net --example probe -- --dir <folder>` runs the network
-service without the window and prints its state, which is useful for checking
-discovery between two machines.
+`cargo run -p lb-core --example headless -- --dir <folder>` runs everything
+except the window and prints its state, which is useful for testing from a
+terminal. `cargo run -p lb-net --example probe -- --dir <folder>` runs the
+network service alone.
 
 To work on the UI in a browser, serve the `app` folder with any static file
 server and open `/ui/index.html?scene=linked`.
@@ -130,7 +161,8 @@ server and open `/ui/index.html?scene=linked`.
 |---|---|
 | `crates/lb-proto` | Wire format. No dependencies |
 | `crates/lb-net` | Device identity, pairing, encrypted sessions, discovery. Cryptography crates only |
-| `crates/lb-input` | macOS permission checks; input capture and injection next. No dependencies |
+| `crates/lb-input` | Keyboard and mouse capture and injection, clipboard, macOS permission checks. No dependencies |
+| `crates/lb-core` | Decides when input is captured, sent, replayed and handed back. No dependencies |
 | `app/src-tauri` | The desktop shell (Tauri) |
 | `app/ui` | The window: plain HTML, CSS and JavaScript, plus the fonts |
 

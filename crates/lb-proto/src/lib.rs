@@ -116,6 +116,8 @@ pub enum DecodeError {
     BadText,
     TooLong,
     Empty,
+    /// A field holds a value the protocol does not define.
+    BadValue,
     /// Not an error for the connection: the receiver skips the message.
     UnknownType(u8),
 }
@@ -127,6 +129,7 @@ impl fmt::Display for DecodeError {
             DecodeError::BadText => f.write_str("text field is not valid UTF-8"),
             DecodeError::TooLong => f.write_str("field is longer than the protocol allows"),
             DecodeError::Empty => f.write_str("empty message"),
+            DecodeError::BadValue => f.write_str("field holds an undefined value"),
             DecodeError::UnknownType(ty) => write!(f, "unknown message type {ty:#04x}"),
         }
     }
@@ -185,10 +188,98 @@ impl Hello {
     }
 }
 
+/// A side of a screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl Edge {
+    pub fn opposite(self) -> Edge {
+        match self {
+            Edge::Left => Edge::Right,
+            Edge::Right => Edge::Left,
+            Edge::Top => Edge::Bottom,
+            Edge::Bottom => Edge::Top,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Edge::Left => "left",
+            Edge::Right => "right",
+            Edge::Top => "top",
+            Edge::Bottom => "bottom",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Edge> {
+        match s {
+            "left" => Some(Edge::Left),
+            "right" => Some(Edge::Right),
+            "top" => Some(Edge::Top),
+            "bottom" => Some(Edge::Bottom),
+            _ => None,
+        }
+    }
+
+    fn to_byte(self) -> u8 {
+        match self {
+            Edge::Left => 0,
+            Edge::Right => 1,
+            Edge::Top => 2,
+            Edge::Bottom => 3,
+        }
+    }
+
+    fn from_byte(b: u8) -> Result<Edge, DecodeError> {
+        match b {
+            0 => Ok(Edge::Left),
+            1 => Ok(Edge::Right),
+            2 => Ok(Edge::Top),
+            3 => Ok(Edge::Bottom),
+            _ => Err(DecodeError::BadValue),
+        }
+    }
+}
+
+/// Where the two screens sit relative to each other, as last arranged by a
+/// user. Like [`RoleClaim`], the higher counter is the newer decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LayoutClaim {
+    pub counter: u64,
+    /// The side of the *sender's* screen that the receiver's screen touches.
+    pub peer_edge: Edge,
+}
+
+/// Mouse buttons, as [`Message::MouseButton`] numbers them.
+pub mod button {
+    pub const LEFT: u8 = 0;
+    pub const RIGHT: u8 = 1;
+    pub const MIDDLE: u8 = 2;
+    pub const BACK: u8 = 3;
+    pub const FORWARD: u8 = 4;
+}
+
+/// Largest clipboard text that is sent, in bytes.
+pub const MAX_CLIPBOARD: usize = 4 * 1024 * 1024;
+
+/// Most clipboard bytes carried by one [`Message::ClipChunk`].
+pub const CLIP_CHUNK: usize = 32 * 1024;
+
 /// One message inside an established session.
 ///
-/// Type bytes `0x10..=0x1f` are reserved for input events and `0x20..=0x2f`
-/// for the clipboard.
+/// Type bytes `0x10..=0x1f` are input and `0x20..=0x2f` the clipboard.
+///
+/// Input flows one way at a time. The *controller* is the machine whose
+/// keyboard and mouse are in use; while its pointer is on the other
+/// machine's screen it sends [`Message::MouseMove`], [`Message::MouseButton`],
+/// [`Message::Scroll`] and [`Message::Key`], bracketed by [`Message::Enter`]
+/// and [`Message::Leave`]. The controlled machine sends [`Message::Return`]
+/// when the pointer is pushed back across the shared edge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
     /// Heartbeat. The receiver answers with [`Message::Pong`] carrying the same id.
@@ -198,12 +289,54 @@ pub enum Message {
     Role(RoleClaim),
     /// The sender is quitting or unpairing; no reconnect attempt is expected.
     Bye,
+    /// A user rearranged the screens on the sending machine.
+    Layout(LayoutClaim),
+
+    /// The controller's pointer has crossed onto the receiver's screen.
+    /// `pos` is how far along the shared edge it crossed, as a fraction of
+    /// 65535. With `centre` set (the switch hotkey) the pointer starts in the
+    /// middle of the screen instead.
+    Enter { pos: u16, centre: bool },
+    /// The controller has taken its input back. The receiver releases every
+    /// key and button it was holding down on the controller's behalf.
+    Leave,
+    /// Sent by the controlled machine: the pointer was pushed back across
+    /// the shared edge at `pos`, so the controller should take it back.
+    Return { pos: u16 },
+    /// Relative pointer motion in points (1/96 inch at 100% scaling), so the
+    /// same hand movement covers the same distance on screens of different
+    /// density.
+    MouseMove { dx: i16, dy: i16 },
+    /// `button` is one of the [`button`] constants.
+    MouseButton { button: u8, down: bool },
+    /// Wheel motion in 1/120ths of a notch; positive `dy` scrolls up,
+    /// positive `dx` scrolls right.
+    Scroll { dx: i16, dy: i16 },
+    /// A physical key, identified by its USB HID usage code (keyboard page),
+    /// so the receiving machine's own layout decides what it types. A second
+    /// `down` without an `up` is a key repeat.
+    Key { usage: u16, down: bool },
+
+    /// Clipboard text of `len` bytes follows in [`Message::ClipChunk`]s
+    /// carrying the same `id`.
+    ClipStart { id: u32, len: u32 },
+    ClipChunk { id: u32, data: Vec<u8> },
 }
 
 const T_PING: u8 = 0x01;
 const T_PONG: u8 = 0x02;
 const T_ROLE: u8 = 0x03;
 const T_BYE: u8 = 0x04;
+const T_LAYOUT: u8 = 0x05;
+const T_ENTER: u8 = 0x10;
+const T_LEAVE: u8 = 0x11;
+const T_RETURN: u8 = 0x12;
+const T_MOUSE_MOVE: u8 = 0x13;
+const T_MOUSE_BUTTON: u8 = 0x14;
+const T_SCROLL: u8 = 0x15;
+const T_KEY: u8 = 0x16;
+const T_CLIP_START: u8 = 0x20;
+const T_CLIP_CHUNK: u8 = 0x21;
 
 impl Message {
     pub fn encode(&self, out: &mut Vec<u8>) {
@@ -222,6 +355,51 @@ impl Message {
                 out.push(claim.sender_controls as u8);
             }
             Message::Bye => out.push(T_BYE),
+            Message::Layout(claim) => {
+                out.push(T_LAYOUT);
+                out.extend_from_slice(&claim.counter.to_be_bytes());
+                out.push(claim.peer_edge.to_byte());
+            }
+            Message::Enter { pos, centre } => {
+                out.push(T_ENTER);
+                out.extend_from_slice(&pos.to_be_bytes());
+                out.push(*centre as u8);
+            }
+            Message::Leave => out.push(T_LEAVE),
+            Message::Return { pos } => {
+                out.push(T_RETURN);
+                out.extend_from_slice(&pos.to_be_bytes());
+            }
+            Message::MouseMove { dx, dy } => {
+                out.push(T_MOUSE_MOVE);
+                out.extend_from_slice(&dx.to_be_bytes());
+                out.extend_from_slice(&dy.to_be_bytes());
+            }
+            Message::MouseButton { button, down } => {
+                out.push(T_MOUSE_BUTTON);
+                out.push(*button);
+                out.push(*down as u8);
+            }
+            Message::Scroll { dx, dy } => {
+                out.push(T_SCROLL);
+                out.extend_from_slice(&dx.to_be_bytes());
+                out.extend_from_slice(&dy.to_be_bytes());
+            }
+            Message::Key { usage, down } => {
+                out.push(T_KEY);
+                out.extend_from_slice(&usage.to_be_bytes());
+                out.push(*down as u8);
+            }
+            Message::ClipStart { id, len } => {
+                out.push(T_CLIP_START);
+                out.extend_from_slice(&id.to_be_bytes());
+                out.extend_from_slice(&len.to_be_bytes());
+            }
+            Message::ClipChunk { id, data } => {
+                out.push(T_CLIP_CHUNK);
+                out.extend_from_slice(&id.to_be_bytes());
+                out.extend_from_slice(data);
+            }
         }
     }
 
@@ -231,11 +409,18 @@ impl Message {
         match ty {
             T_PING => Ok(Message::Ping { id: r.u32()? }),
             T_PONG => Ok(Message::Pong { id: r.u32()? }),
-            T_ROLE => Ok(Message::Role(RoleClaim {
-                counter: r.u64()?,
-                sender_controls: r.u8()? != 0,
-            })),
+            T_ROLE => Ok(Message::Role(RoleClaim { counter: r.u64()?, sender_controls: r.u8()? != 0 })),
             T_BYE => Ok(Message::Bye),
+            T_LAYOUT => Ok(Message::Layout(LayoutClaim { counter: r.u64()?, peer_edge: Edge::from_byte(r.u8()?)? })),
+            T_ENTER => Ok(Message::Enter { pos: r.u16()?, centre: r.u8()? != 0 }),
+            T_LEAVE => Ok(Message::Leave),
+            T_RETURN => Ok(Message::Return { pos: r.u16()? }),
+            T_MOUSE_MOVE => Ok(Message::MouseMove { dx: r.u16()? as i16, dy: r.u16()? as i16 }),
+            T_MOUSE_BUTTON => Ok(Message::MouseButton { button: r.u8()?, down: r.u8()? != 0 }),
+            T_SCROLL => Ok(Message::Scroll { dx: r.u16()? as i16, dy: r.u16()? as i16 }),
+            T_KEY => Ok(Message::Key { usage: r.u16()?, down: r.u8()? != 0 }),
+            T_CLIP_START => Ok(Message::ClipStart { id: r.u32()?, len: r.u32()? }),
+            T_CLIP_CHUNK => Ok(Message::ClipChunk { id: r.u32()?, data: r.rest.to_vec() }),
             other => Err(DecodeError::UnknownType(other)),
         }
     }
@@ -360,12 +545,50 @@ mod tests {
             Message::Pong { id: 1 },
             Message::Role(RoleClaim { counter: u64::MAX, sender_controls: false }),
             Message::Bye,
+            Message::Layout(LayoutClaim { counter: 9, peer_edge: Edge::Bottom }),
+            Message::Enter { pos: 40000, centre: false },
+            Message::Enter { pos: 0, centre: true },
+            Message::Leave,
+            Message::Return { pos: 65535 },
+            Message::MouseMove { dx: -300, dy: 12 },
+            Message::MouseMove { dx: i16::MAX, dy: i16::MIN },
+            Message::MouseButton { button: button::FORWARD, down: true },
+            Message::Scroll { dx: -120, dy: 240 },
+            Message::Key { usage: 0xE3, down: false },
+            Message::ClipStart { id: 7, len: 70000 },
+            Message::ClipChunk { id: 7, data: "h\u{e9}llo".as_bytes().to_vec() },
+            Message::ClipChunk { id: 8, data: Vec::new() },
         ];
         for m in all {
             let mut buf = Vec::new();
             m.encode(&mut buf);
             assert_eq!(Message::decode(&buf).unwrap(), m);
         }
+    }
+
+    #[test]
+    fn an_undefined_edge_is_rejected() {
+        let mut buf = Vec::new();
+        Message::Layout(LayoutClaim { counter: 1, peer_edge: Edge::Left }).encode(&mut buf);
+        *buf.last_mut().unwrap() = 9;
+        assert_eq!(Message::decode(&buf), Err(DecodeError::BadValue));
+    }
+
+    #[test]
+    fn edges_have_opposites_and_names() {
+        for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+            assert_eq!(edge.opposite().opposite(), edge);
+            assert_ne!(edge.opposite(), edge);
+            assert_eq!(Edge::parse(edge.as_str()), Some(edge));
+        }
+        assert_eq!(Edge::parse("sideways"), None);
+    }
+
+    #[test]
+    fn a_full_clipboard_chunk_fits_in_one_frame() {
+        let mut buf = Vec::new();
+        Message::ClipChunk { id: 1, data: vec![0; CLIP_CHUNK] }.encode(&mut buf);
+        assert!(buf.len() <= MAX_PLAINTEXT);
     }
 
     #[test]

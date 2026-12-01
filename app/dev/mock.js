@@ -4,7 +4,7 @@
 //
 // Serve the `app` folder with any static file server and open
 // /ui/index.html?scene=NAME, where NAME is one of: empty, found, pairing,
-// searching, linked, refused, permissions.
+// searching, linked, controlling, blocked, refused, permissions.
 
 const mac = {
   id: 'b1'.repeat(32),
@@ -16,6 +16,8 @@ const mac = {
   address: '192.168.1.42',
   latencyMs: 1,
   localControls: true,
+  peerEdge: 'right',
+  activity: 'idle',
   error: null,
 };
 
@@ -27,6 +29,7 @@ const base = {
   port: 51234,
   address: '192.168.1.20',
   discoveryError: null,
+  inputError: null,
   pairing: null,
   pairingNotice: null,
   peers: [],
@@ -48,6 +51,15 @@ const scenes = {
     peers: [{ ...mac, status: 'searching', latencyMs: null, address: '192.168.1.42:50911' }],
   }),
   linked: () => ({ ...base, peers: [mac] }),
+  controlling: () => ({ ...base, peers: [{ ...mac, activity: 'controlling', peerEdge: 'left' }] }),
+  blocked: () => ({
+    ...base,
+    os: 'macos',
+    deviceName: 'Studio-Mac',
+    inputError:
+      'macOS has not granted LanBridge the Accessibility permission, so it cannot share the keyboard and mouse.',
+    peers: [{ ...mac, name: 'WORKSTATION', os: 'windows', localControls: false, peerEdge: 'top' }],
+  }),
   refused: () => ({
     ...base,
     peers: [
@@ -89,6 +101,11 @@ async function invoke(command, args = {}) {
       return change({
         ...state,
         peers: state.peers.map((p) => (p.id === args.id ? { ...p, localControls: args.localControls } : p)),
+      });
+    case 'set_layout':
+      return change({
+        ...state,
+        peers: state.peers.map((p) => (p.id === args.id ? { ...p, peerEdge: args.peerEdge } : p)),
       });
     case 'unpair':
       return change({ ...state, peers: state.peers.filter((p) => p.id !== args.id) });

@@ -460,6 +460,93 @@ footer {
   padding-top: 4px;
 }
 
+/* Screen arrangement */
+
+.stage {
+  position: relative;
+  height: 196px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--ground);
+  overflow: hidden;
+  touch-action: none;
+}
+
+.screen {
+  position: absolute;
+  left: calc(50% - 52px);
+  top: 70px;
+  width: 104px;
+  height: 56px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--pane);
+  color: var(--text-2);
+  font-size: 12px;
+  text-align: center;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.screen.peer {
+  border-color: var(--accent);
+  color: var(--text);
+  cursor: grab;
+  z-index: 2;
+}
+
+.screen.peer.dragging {
+  cursor: grabbing;
+  background: var(--raised);
+}
+
+.screen.peer.left,
+.slot.left {
+  left: calc(50% - 52px - 110px);
+}
+
+.screen.peer.right,
+.slot.right {
+  left: calc(50% + 52px + 6px);
+}
+
+.screen.peer.top,
+.slot.top {
+  top: 8px;
+}
+
+.screen.peer.bottom,
+.slot.bottom {
+  top: 132px;
+}
+
+/* Where the other machine can be dropped. */
+.slot {
+  position: absolute;
+  left: calc(50% - 52px);
+  top: 70px;
+  width: 104px;
+  height: 56px;
+  padding: 0;
+  border: 1px dashed var(--line);
+  background: transparent;
+}
+
+.slot:hover:not(:disabled),
+.slot.target {
+  border-color: var(--accent);
+  background: var(--pane);
+}
+
+.slot.taken {
+  border-color: transparent;
+}
+
 /* Permissions screen */
 
 .item {

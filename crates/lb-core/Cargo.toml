@@ -1,0 +1,12 @@
+[package]
+name = "lb-core"
+description = "lanbridge control logic: decides when input is captured, sent, replayed and handed back"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+lb-proto.workspace = true
+lb-net.workspace = true
+lb-input.workspace = true

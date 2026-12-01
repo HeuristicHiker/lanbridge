@@ -10,8 +10,10 @@ repository.workspace = true
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+lb-proto.workspace = true
 lb-net.workspace = true
 lb-input.workspace = true
+lb-core.workspace = true
 # The window and its web view. `custom-protocol` makes a plain `cargo build`
 # embed the UI files in the executable, so no separate build tool is needed.
 tauri = { version = "2", features = ["custom-protocol"] }

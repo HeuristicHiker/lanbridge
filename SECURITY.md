@@ -6,12 +6,13 @@ you run it.
 
 ## TL;DR
 
-- **Status.** Preview. This build pairs and connects two machines; it does
-  **not** capture or inject input yet. Nothing here has had an outside
-  security audit.
-- **Treat pairing like handing over your keyboard.** Once input sharing
-  lands, a paired device can do anything you can do at the keyboard. Pair
-  only your own machines.
+- **Status.** Preview. Keyboard, mouse and text clipboard sharing work.
+  Nothing here has had an outside security audit.
+- **Treat pairing like handing over your keyboard.** A paired device that
+  is set as the controller can do anything you can do at this machine's
+  keyboard. Pair only your own machines.
+- **Copied text is shared.** While two machines are connected, text you
+  copy on one is sent to the other's clipboard, passwords included.
 - **Local network only.** No account, no relay server, no telemetry, no
   update check. The app ignores anything that does not come from a
   local-network address.
@@ -59,13 +60,39 @@ The rest of this page is the detail behind each point.
 |---|---|---|
 | Find other lanbridge devices on the LAN | Yes | |
 | Pair, and hold an encrypted connection | Yes | |
-| Read keyboard and mouse input on the controlling machine | No | Milestone 1b |
-| Inject keyboard and mouse input on the controlled machine | No | Milestone 1b |
-| Read and set the text clipboard | No | Milestone 1b |
-| Send files, share a folder | No | Later milestones |
+| Read keyboard and mouse input on the controlling machine | Yes | |
+| Inject keyboard and mouse input on the controlled machine | Yes | |
+| Read and set the text clipboard | Yes | |
+| Clipboard images, files, shared folders | No | Later milestones |
 
 Each row that says "planned" widens what a paired device can do to the other
 machine. This page will be updated as each one lands.
+
+**Input.** One machine at a time is the *controller*: the one whose physical
+keyboard and mouse are in use. You choose which in the window, on either
+machine.
+
+- The controlled machine accepts input from the controller only, only while
+  the two are connected, and only between the controller's pointer crossing
+  onto its screen and leaving again. It installs no hooks.
+- The controller reads its own keyboard only while its pointer is on the
+  other machine's screen. On Windows the keyboard is not hooked at all
+  outside that time. On macOS the event tap also sees key presses while
+  watching the screen edge, to recognise the two hotkeys, and passes them
+  through untouched.
+- Captured keys are sent to the paired machine and nowhere else. Nothing is
+  logged or stored.
+- Ctrl+Alt+Shift+Esc (Control+Option+Shift+Esc on a Mac) always brings input
+  back to the machine you are sitting at. It is handled inside the hook
+  itself, so it works even if the rest of the app has stopped responding.
+  Input also comes back by itself if the other machine stops answering for
+  1.5 seconds.
+
+**Clipboard.** While connected, each machine checks its clipboard a few
+times a second and sends newly copied text (up to 4 MB) to the other, which
+puts it on its own clipboard. This is automatic and cannot be turned off
+yet. It includes anything you copy from a password manager. What was on the
+clipboard before the machines connected is not sent.
 
 ## 2. Who it defends against
 
@@ -227,9 +254,11 @@ other machine, delete `identity.key` here, and pair again.
   window. They are children of the app and exit with it. This has been
   checked: after closing the window, no lanbridge or helper process is left
   and both ports are closed.
-- When input sharing lands, the keyboard and mouse hooks will live inside
-  this process. Windows removes such hooks when the process ends, however it
-  ends.
+- The keyboard and mouse hooks (Windows low-level hooks, a macOS event tap)
+  live inside this process. The operating system removes them when the
+  process ends, however it ends. This has been checked on Windows.
+- Input this app injects is marked, and its own hooks ignore anything
+  carrying the mark, so the two halves cannot feed each other.
 - The release build aborts on any internal error rather than trying to
   continue in an unknown state.
 
@@ -271,8 +300,13 @@ dependencies, all cryptography.
 Together they bring in 35 crates, all of them cryptographic primitives from
 the RustCrypto and dalek projects or small helpers those need. Sockets,
 threads, discovery, the settings file and JSON output are written against
-the Rust standard library. Operating-system calls are declared by hand
-rather than through binding crates.
+the Rust standard library.
+
+**Input and clipboard:** no dependencies. The Windows and macOS calls for
+hooks, injection and the clipboard are declared by hand in
+[`crates/lb-input`](crates/lb-input/src), rather than through binding
+crates. That code is necessarily `unsafe`; each use is commented with why
+it is sound.
 
 **Window:** Tauri, which draws the window and connects it to the core. It
 brings about 210 further crates on Windows. This is the large remaining
@@ -322,7 +356,11 @@ of this third-party code for lanbridge's sake.
 - **Timing is visible.** Encryption hides what is typed, not when. Someone
   watching the network can see the rhythm of activity.
 - **A paired device is fully trusted.** There is no per-device permission
-  such as "clipboard only".
+  such as "clipboard only", and clipboard sharing cannot yet be switched
+  off separately.
+- **Other programs' synthetic input is forwarded too.** While the controller
+  is capturing, input generated by other software on it (macro tools,
+  remote-desktop software) is treated like the user's and sent across.
 - **Anti-cheat.** Do not run lanbridge while a game protected by Riot
   Vanguard or similar is running. Injected input is what anti-cheat looks
   for. Quitting lanbridge is enough to be clean.

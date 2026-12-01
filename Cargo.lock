@@ -2052,16 +2052,30 @@ dependencies = [
 name = "lanbridge"
 version = "0.1.0"
 dependencies = [
+ "lb-core",
  "lb-input",
  "lb-net",
+ "lb-proto",
  "serde_json",
  "tauri",
  "tauri-build",
 ]
 
 [[package]]
+name = "lb-core"
+version = "0.1.0"
+dependencies = [
+ "lb-input",
+ "lb-net",
+ "lb-proto",
+]
+
+[[package]]
 name = "lb-input"
 version = "0.1.0"
+dependencies = [
+ "lb-proto",
+]
 
 [[package]]
 name = "lb-net"
