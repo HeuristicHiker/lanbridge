@@ -1,0 +1,10 @@
+[package]
+name = "lb-input"
+description = "lanbridge input layer: OS permission checks now, capture and injection next"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true

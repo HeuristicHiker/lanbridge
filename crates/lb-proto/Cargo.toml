@@ -1,0 +1,10 @@
+[package]
+name = "lb-proto"
+description = "lanbridge wire format: constants, handshake payloads and session messages"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+thiserror.workspace = true

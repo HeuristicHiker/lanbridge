@@ -1,0 +1,28 @@
+[package]
+name = "lb-net"
+description = "lanbridge networking: device identity, pairing, encrypted sessions and LAN discovery"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+lb-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+log.workspace = true
+# Only the one cipher suite the protocol uses; the other ciphers snow can
+# provide are left out of the build.
+snow = { version = "0.10", default-features = false, features = ["std", "default-resolver", "use-curve25519", "use-chacha20poly1305", "use-blake2", "use-getrandom"] }
+spake2 = "0.4"
+mdns-sd = "0.22"
+getrandom = "0.3"
+if-addrs = "0.15"
+gethostname = "1"
+dirs = "6"
+
+[dev-dependencies]
+tokio = { workspace = true }
+getrandom = "0.3"

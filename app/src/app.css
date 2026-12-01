@@ -1,0 +1,227 @@
+/* Sumi & Beni: ink black with crimson. Dark only. */
+:root {
+  --ground: #0d0116;
+  --pane: #1b1719;
+  --raised: #333132;
+  --line: #4a4647;
+  --text: #f6f5ea;
+  --text-2: #a1a3a6;
+  --text-3: #8a8c8e;
+  --accent: #f15b6c;
+  --notice: #fcaf17;
+  --done: #65c294;
+  --error: #f04e23;
+
+  --radius: 3px;
+  --ui: 'IBM Plex Sans Condensed', 'Segoe UI', system-ui, sans-serif;
+  --display: 'Cormorant Upright', 'Iowan Old Style', Georgia, serif;
+
+  color-scheme: dark;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--ground);
+  color: var(--text);
+  font-family: var(--ui);
+  font-size: 13px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+  /* A tool window, not a document. */
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
+  overflow: hidden;
+}
+
+#app {
+  height: 100%;
+}
+
+h1,
+h2,
+p {
+  margin: 0;
+}
+
+h1 {
+  font-family: var(--display);
+  font-weight: 500;
+  font-size: 44px;
+  line-height: 1.05;
+  letter-spacing: 0.005em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+h2 {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--text-2);
+}
+
+button,
+input {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: transparent;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+button:hover:not(:disabled) {
+  background: var(--raised);
+}
+
+button:disabled {
+  color: var(--text-3);
+  cursor: default;
+}
+
+button.primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--ground);
+  font-weight: 600;
+}
+
+button.primary:hover:not(:disabled) {
+  background: var(--accent);
+  filter: brightness(1.08);
+}
+
+button.primary:disabled {
+  border-color: var(--line);
+  background: transparent;
+  color: var(--text-3);
+}
+
+/* A text-weight action that should not compete with the main one. */
+button.quiet {
+  height: auto;
+  padding: 0;
+  border: 0;
+  color: var(--text-2);
+  text-decoration: underline;
+  text-decoration-color: var(--line);
+  text-underline-offset: 3px;
+}
+
+button.quiet:hover:not(:disabled) {
+  background: transparent;
+  color: var(--text);
+}
+
+input {
+  height: 28px;
+  min-width: 0;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--ground);
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+input::placeholder {
+  color: var(--text-3);
+}
+
+input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+button:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.selectable {
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
+}
+
+.pane {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--pane);
+}
+
+.caption {
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.label {
+  color: var(--text-2);
+}
+
+.done {
+  color: var(--done);
+}
+
+.notice {
+  color: var(--notice);
+}
+
+.error {
+  color: var(--error);
+}
+
+.dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-3);
+}
+
+.dot.done {
+  background: var(--done);
+}
+
+.dot.notice {
+  background: var(--notice);
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--raised);
+  border-radius: var(--radius);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  button,
+  input {
+    transition:
+      background-color 80ms linear,
+      border-color 80ms linear;
+  }
+}

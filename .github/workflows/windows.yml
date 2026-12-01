@@ -1,0 +1,79 @@
+name: Windows build
+
+# Builds lanbridge.exe. On pushes to main it also replaces the Windows file in
+# the rolling "latest" release. Pull requests only build and test.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# A newer push supersedes an older run, so an old build can never be
+# published over a newer one.
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install UI dependencies
+        working-directory: app
+        run: npm ci --ignore-scripts
+
+      - name: Type-check the UI
+        working-directory: app
+        run: npm run check
+
+      - name: Test the core crates
+        run: cargo test --locked --workspace --exclude lanbridge
+
+      # A plain executable, no installer: nothing is written to the registry
+      # and there is nothing to uninstall.
+      - name: Build the app
+        working-directory: app
+        run: npx tauri build --no-bundle -- --locked
+
+      - name: Name the executable
+        shell: bash
+        run: cp target/release/lanbridge.exe lanbridge-windows-x64.exe
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lanbridge-windows-x64
+          path: lanbridge-windows-x64.exe
+          if-no-files-found: error
+
+  # Kept apart from the build so the token that can write to the repository
+  # never runs alongside build scripts or dependencies.
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: lanbridge-windows-x64
+      - name: Publish to the rolling release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/publish-latest.sh lanbridge-windows-x64.exe

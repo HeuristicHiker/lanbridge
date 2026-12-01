@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Two screens side by side on ink black; the crimson stroke is the pointer crossing between them. -->
+  <rect width="1024" height="1024" rx="200" fill="#0D0116"/>
+  <rect x="150" y="330" width="330" height="364" rx="18" fill="#1B1719" stroke="#F6F5EA" stroke-width="28"/>
+  <rect x="544" y="330" width="330" height="364" rx="18" fill="#1B1719" stroke="#F6F5EA" stroke-width="28"/>
+  <path d="M330 512 H694" stroke="#F15B6C" stroke-width="44" stroke-linecap="round"/>
+  <path d="M634 440 L706 512 L634 584" fill="none" stroke="#F15B6C" stroke-width="44" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/lb-proto",
+    "crates/lb-net",
+    "crates/lb-input",
+    "app/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/HeuristicHiker/lanbridge"
+
+[workspace.dependencies]
+lb-proto = { path = "crates/lb-proto" }
+lb-net = { path = "crates/lb-net" }
+lb-input = { path = "crates/lb-input" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+log = "0.4"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+# A panic anywhere ends the process, and with it every hook: nothing can be
+# left half-installed by an unwinding thread.
+panic = "abort"
