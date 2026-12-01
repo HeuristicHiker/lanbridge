@@ -86,6 +86,14 @@ machine.
   through untouched.
 - Captured keys are sent to the paired machine and nowhere else. Nothing is
   logged or stored.
+- The controller's own pointer is hidden while it is on the other machine's
+  screen, and comes back when control returns or the app ends, however it
+  ends. On Windows this is a window of a few pixels under the pointer, all
+  but transparent, that exists only for that time. On macOS it needs one
+  undocumented system call, the same one Synergy and its descendants use,
+  because macOS otherwise lets only the frontmost app hide the pointer. It
+  is looked up when needed, so a macOS version without it leaves the pointer
+  visible and changes nothing else.
 - Ctrl+Alt+Shift+Esc (Control+Option+Shift+Esc on a Mac) always brings input
   back to the machine you are sitting at. It is handled inside the hook
   itself, so it works even if the rest of the app has stopped responding.

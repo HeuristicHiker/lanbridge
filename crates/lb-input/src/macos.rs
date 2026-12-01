@@ -12,7 +12,7 @@
 //!   pointer being pushed across the edge, and key presses for the two
 //!   hotkeys. Everything else passes through untouched.
 //! * While capturing: the tap swallows keyboard and mouse events and passes
-//!   them on, and the pointer is detached from the mouse so it stays put.
+//!   them on, and the pointer is detached from the mouse and hidden.
 //!
 //! Events this process posts are marked and ignored by its own tap.
 
@@ -66,6 +66,8 @@ extern "C" {
     fn CGEventPost(tap: u32, event: Ref);
     fn CGAssociateMouseAndMouseCursorPosition(connected: u32) -> i32;
     fn CGWarpMouseCursorPosition(position: CGPoint) -> i32;
+    fn CGDisplayHideCursor(display: u32) -> i32;
+    fn CGDisplayShowCursor(display: u32) -> i32;
     fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
     fn CGDisplayBounds(display: u32) -> CGRect;
     fn CGMainDisplayID() -> u32;
@@ -74,12 +76,19 @@ extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     static kCFRunLoopCommonModes: Ref;
+    static kCFBooleanTrue: Ref;
+    fn CFStringCreateWithCString(allocator: Ref, text: *const c_char, encoding: u32) -> Ref;
     fn CFMachPortCreateRunLoopSource(allocator: Ref, port: Ref, order: isize) -> Ref;
     fn CFRunLoopGetCurrent() -> Ref;
     fn CFRunLoopAddSource(run_loop: Ref, source: Ref, mode: Ref);
     fn CFRunLoopRun();
     fn CFRunLoopStop(run_loop: Ref);
     fn CFRelease(object: *const c_void);
+}
+
+extern "C" {
+    /// From the system library: finds a function by name at run time.
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
 }
 
 // Event types.
@@ -181,6 +190,46 @@ fn clamp_i16(v: i64) -> i16 {
     v.clamp(i16::MIN as i64, i16::MAX as i64) as i16
 }
 
+/// Lets this process hide the pointer while another application is in front.
+///
+/// macOS honours `CGDisplayHideCursor` only from the frontmost application,
+/// and while the other machine is being controlled that is whatever the user
+/// was last working in, not LanBridge. A process can ask for the restriction
+/// to be lifted by setting `SetsCursorInBackground` on its own connection to
+/// the window server. There is no documented call for that, so this uses the
+/// undocumented one that Synergy and its descendants have used for years.
+///
+/// The two functions are looked up by name when needed rather than linked.
+/// On a macOS version that no longer has them the pointer simply stays
+/// visible, instead of the app failing to start.
+fn allow_hiding_in_background() {
+    type DefaultConnection = unsafe extern "C" fn() -> i32;
+    type SetProperty = unsafe extern "C" fn(connection: i32, target: i32, key: Ref, value: Ref) -> i32;
+    /// Search every library already loaded into the process.
+    const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
+    const UTF8: u32 = 0x0800_0100;
+
+    // SAFETY: the names are NUL-terminated. The pointers are checked before
+    // use and the signatures are the ones these functions have had since
+    // they were introduced. The string is created and released here.
+    unsafe {
+        let connection = dlsym(RTLD_DEFAULT, c"_CGSDefaultConnection".as_ptr());
+        let set = dlsym(RTLD_DEFAULT, c"CGSSetConnectionProperty".as_ptr());
+        if connection.is_null() || set.is_null() {
+            return;
+        }
+        let connection: DefaultConnection = std::mem::transmute(connection);
+        let set: SetProperty = std::mem::transmute(set);
+        let key = CFStringCreateWithCString(std::ptr::null_mut(), c"SetsCursorInBackground".as_ptr(), UTF8);
+        if key.is_null() {
+            return;
+        }
+        let id = connection();
+        set(id, id, key, kCFBooleanTrue);
+        CFRelease(key as *const c_void);
+    }
+}
+
 // ---- Capture ----
 
 struct Tap {
@@ -194,6 +243,9 @@ struct Tap {
     buttons_down: u8,
     wheel_x: Carry,
     wheel_y: Carry,
+    /// Set while this process has the pointer hidden. macOS counts hides and
+    /// shows, so each hide must be undone exactly once.
+    pointer_hidden: bool,
     /// The tap's Mach port, for switching it back on if macOS turns it off.
     port: Ref,
 }
@@ -229,6 +281,7 @@ impl Capture {
             buttons_down: 0,
             wheel_x: Carry::default(),
             wheel_y: Carry::default(),
+            pointer_hidden: false,
             port: std::ptr::null_mut(),
         }));
         let (ready, started) = mpsc::channel::<Result<Shared, String>>();
@@ -350,6 +403,13 @@ impl Tap {
         // mouse's motion goes to the other machine.
         // SAFETY: takes a flag only.
         unsafe { CGAssociateMouseAndMouseCursorPosition(0) };
+        // And hide it, so it does not sit at the edge looking usable. macOS
+        // shows it again by itself if this process ends.
+        if !self.pointer_hidden {
+            allow_hiding_in_background();
+            // SAFETY: takes a display id only.
+            self.pointer_hidden = unsafe { CGDisplayHideCursor(CGMainDisplayID()) } == 0;
+        }
         let flags = self.modifiers_down_flags();
         let held = |flag: u64| flags & flag != 0;
         // All three held means the switch hotkey started this, and its key
@@ -380,6 +440,11 @@ impl Tap {
             // Reattaching after the move also cancels the short freeze macOS
             // applies to the mouse after a pointer warp.
             CGAssociateMouseAndMouseCursorPosition(1);
+            // Shown only after the move, so it does not flash where it was.
+            if self.pointer_hidden {
+                CGDisplayShowCursor(CGMainDisplayID());
+                self.pointer_hidden = false;
+            }
         }
     }
 

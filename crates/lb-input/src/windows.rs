@@ -10,7 +10,8 @@
 //! * While watching: the mouse hook only (to see the pointer pushed across
 //!   the edge) and two `RegisterHotKey` hotkeys. The keyboard is not hooked.
 //! * While capturing: the mouse hook and the keyboard hook, both swallowing
-//!   what they see and passing it on.
+//!   what they see and passing it on, and a window of a few pixels under the
+//!   parked pointer that hides it.
 //!
 //! Events this process injects are marked and ignored by its own hooks.
 //! A machine that is only being controlled installs no hooks at all.
@@ -94,6 +95,21 @@ struct Input {
 }
 
 type HookProc = unsafe extern "system" fn(code: i32, wparam: usize, lparam: isize) -> isize;
+type WindowProc = unsafe extern "system" fn(hwnd: isize, message: u32, wparam: usize, lparam: isize) -> isize;
+
+#[repr(C)]
+struct WindowClass {
+    style: u32,
+    window_proc: WindowProc,
+    class_extra: i32,
+    window_extra: i32,
+    instance: isize,
+    icon: isize,
+    cursor: isize,
+    background: isize,
+    menu_name: *const u16,
+    class_name: *const u16,
+}
 
 #[link(name = "user32")]
 extern "system" {
@@ -102,6 +118,28 @@ extern "system" {
     fn CallNextHookEx(hook: isize, code: i32, wparam: usize, lparam: isize) -> isize;
     fn GetMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32) -> i32;
     fn PeekMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32, remove: u32) -> i32;
+    fn DispatchMessageW(msg: *const Msg) -> isize;
+    fn RegisterClassW(class: *const WindowClass) -> u16;
+    #[allow(clippy::too_many_arguments)]
+    fn CreateWindowExW(
+        ex_style: u32,
+        class_name: *const u16,
+        title: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        parent: isize,
+        menu: isize,
+        instance: isize,
+        param: *mut c_void,
+    ) -> isize;
+    fn DestroyWindow(hwnd: isize) -> i32;
+    fn DefWindowProcW(hwnd: isize, message: u32, wparam: usize, lparam: isize) -> isize;
+    fn SetLayeredWindowAttributes(hwnd: isize, colour_key: u32, alpha: u8, flags: u32) -> i32;
+    fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, width: i32, height: i32, flags: u32) -> i32;
+    fn SetCursor(cursor: isize) -> isize;
     fn PostThreadMessageW(thread: u32, msg: u32, wparam: usize, lparam: isize) -> i32;
     fn RegisterHotKey(hwnd: isize, id: i32, modifiers: u32, vk: u32) -> i32;
     fn UnregisterHotKey(hwnd: isize, id: i32) -> i32;
@@ -133,6 +171,22 @@ extern "system" {
 
 const WH_KEYBOARD_LL: i32 = 13;
 const WH_MOUSE_LL: i32 = 14;
+
+const WM_SETCURSOR: u32 = 0x0020;
+const WM_MOUSEACTIVATE: u32 = 0x0021;
+const MA_NOACTIVATE: isize = 3;
+
+const WS_POPUP: u32 = 0x8000_0000;
+const WS_EX_TOPMOST: u32 = 0x0000_0008;
+const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+const WS_EX_LAYERED: u32 = 0x0008_0000;
+const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+const LWA_ALPHA: u32 = 0x2;
+const HWND_TOPMOST: isize = -1;
+const SWP_NOSIZE: u32 = 0x0001;
+const SWP_NOMOVE: u32 = 0x0002;
+const SWP_NOACTIVATE: u32 = 0x0010;
+const SWP_SHOWWINDOW: u32 = 0x0040;
 
 const WM_KEYDOWN: usize = 0x0100;
 const WM_SYSKEYDOWN: usize = 0x0104;
@@ -262,6 +316,8 @@ struct Hooks {
     capturing: bool,
     /// Where the pointer stays while its motion is being swallowed.
     park: Point,
+    /// The window that hides the parked pointer, or 0. See [`COVER_SIZE`].
+    cover: isize,
     scale: f64,
     carry_x: Carry,
     carry_y: Carry,
@@ -335,12 +391,14 @@ fn hook_thread(sink: Box<dyn Fn(CaptureEvent)>, ready: mpsc::Sender<u32>) {
     unsafe {
         PeekMessageW(&mut msg, 0, WM_APP, WM_APP, 0);
     }
+    register_cover_class();
     HOOKS.with(|h| {
         *h.borrow_mut() = Some(Hooks {
             sink,
             edge: None,
             capturing: false,
             park: Point::default(),
+            cover: 0,
             scale: 1.0,
             carry_x: Carry::default(),
             carry_y: Carry::default(),
@@ -379,6 +437,13 @@ fn hook_thread(sink: Box<dyn Fn(CaptureEvent)>, ready: mpsc::Sender<u32>) {
                 HOTKEY_PANIC => (h.sink)(CaptureEvent::PanicHotkey),
                 _ => {}
             }),
+            // Messages for the cover window go to its window procedure.
+            _ if msg.hwnd != 0 => {
+                // SAFETY: `msg` was filled in by GetMessageW.
+                unsafe {
+                    DispatchMessageW(&msg);
+                }
+            }
             _ => {}
         }
     }
@@ -438,6 +503,7 @@ impl Hooks {
                 self.key_hook = SetWindowsHookExW(WH_KEYBOARD_LL, key_proc, GetModuleHandleW(std::ptr::null()), 0);
             }
         }
+        self.hide_pointer();
         self.scale = pixels_per_point();
         self.carry_x.reset();
         self.carry_y.reset();
@@ -464,6 +530,53 @@ impl Hooks {
             unsafe {
                 SetCursorPos(x.round() as i32, y.round() as i32);
             }
+        }
+        // After the move, so the pointer does not flash where it was parked.
+        self.show_pointer();
+    }
+
+    /// Hides the pointer where it is parked, by putting the cover window
+    /// under it.
+    fn hide_pointer(&mut self) {
+        if self.cover != 0 {
+            return;
+        }
+        let class = cover_class();
+        let (x, y) = (self.park.x - COVER_SIZE / 2, self.park.y - COVER_SIZE / 2);
+        // SAFETY: the class name is NUL-terminated and outlives the calls;
+        // the window is created, shown and later destroyed on this thread.
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class.as_ptr(),
+                std::ptr::null(),
+                WS_POPUP,
+                x,
+                y,
+                COVER_SIZE,
+                COVER_SIZE,
+                0,
+                0,
+                GetModuleHandleW(std::ptr::null()),
+                std::ptr::null_mut(),
+            );
+            if hwnd == 0 {
+                // The pointer stays visible, which is harmless.
+                return;
+            }
+            SetLayeredWindowAttributes(hwnd, 0, COVER_ALPHA, LWA_ALPHA);
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            self.cover = hwnd;
+        }
+    }
+
+    fn show_pointer(&mut self) {
+        if self.cover != 0 {
+            // SAFETY: the handle came from CreateWindowExW on this thread.
+            unsafe {
+                DestroyWindow(self.cover);
+            }
+            self.cover = 0;
         }
     }
 
@@ -556,6 +669,64 @@ impl Hooks {
 
 fn clamp_i16(v: i32) -> i16 {
     v.clamp(i16::MIN as i32, i16::MAX as i32) as i16
+}
+
+// ---- Hiding the parked pointer ----
+//
+// Windows has no call that hides the pointer for the whole desktop. What it
+// shows is chosen by the window the pointer is over, so while capturing, a
+// window of a few pixels sits under the parked pointer and chooses "none".
+// It is all but transparent, never takes the focus, has no taskbar button,
+// and exists only while the other machine is being controlled.
+
+/// Width and height of the cover window, in pixels, centred on the pointer.
+/// More than the one pixel that matters, in case something nudges the
+/// pointer a little while it is parked.
+const COVER_SIZE: i32 = 32;
+
+/// Out of 255. Not zero, because Windows lets the mouse pass straight
+/// through a fully transparent window and the pointer would come back.
+const COVER_ALPHA: u8 = 1;
+
+fn cover_class() -> Vec<u16> {
+    "LanBridgePointerCover".encode_utf16().chain(Some(0)).collect()
+}
+
+/// Registers the cover window's class. Called once per hook thread; a second
+/// registration in the same process fails, which changes nothing.
+fn register_cover_class() {
+    let name = cover_class();
+    // SAFETY: the structure and the name it points to are valid for the
+    // call, and the window procedure is valid for the life of the process.
+    unsafe {
+        RegisterClassW(&WindowClass {
+            style: 0,
+            window_proc: cover_proc,
+            class_extra: 0,
+            window_extra: 0,
+            instance: GetModuleHandleW(std::ptr::null()),
+            icon: 0,
+            cursor: 0,
+            background: 0,
+            menu_name: std::ptr::null(),
+            class_name: name.as_ptr(),
+        });
+    }
+}
+
+unsafe extern "system" fn cover_proc(hwnd: isize, message: u32, wparam: usize, lparam: isize) -> isize {
+    match message {
+        WM_SETCURSOR => {
+            // SAFETY: a null handle means "no pointer".
+            unsafe {
+                SetCursor(0);
+            }
+            1
+        }
+        WM_MOUSEACTIVATE => MA_NOACTIVATE,
+        // SAFETY: passing the unmodified arguments on is always valid.
+        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
 }
 
 unsafe extern "system" fn mouse_proc(code: i32, wparam: usize, lparam: isize) -> isize {

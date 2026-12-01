@@ -136,8 +136,9 @@ To remove lanbridge completely, delete the app and those folders.
   (or similar) is running. Injected input is exactly what anti-cheat looks
   for. Quitting lanbridge is enough to be clean: it leaves no service, driver
   or hook behind.
-- **The pointer stays visible on the controller.** While you are working on
-  the other machine, the controller's pointer waits at the edge it left by.
+- **The controller's pointer is hidden, not moved.** While you are working on
+  the other machine, the controller's pointer waits, hidden, at the edge it
+  left by. On a Mac it can stay visible if it was left over the Dock.
 - **Several monitors.** The edge that crosses over is the outer edge of the
   whole desktop on that side.
 - **Caps Lock** pressed on a Windows keyboard does not toggle on the Mac.
