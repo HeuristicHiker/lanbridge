@@ -6,13 +6,15 @@ you run it.
 
 ## TL;DR
 
-- **Status.** Preview. Keyboard, mouse and text clipboard sharing work.
+- **Status.** Preview. Keyboard, mouse and clipboard sharing (text and
+  images) work.
   Nothing here has had an outside security audit.
 - **Treat pairing like handing over your keyboard.** A paired device that
   is set as the controller can do anything you can do at this machine's
   keyboard. Pair only your own machines.
-- **Copied text is shared.** While two machines are connected, text you
-  copy on one is sent to the other's clipboard, passwords included.
+- **What you copy is shared.** While two machines are connected, text and
+  images you copy on one are sent to the other's clipboard, passwords and
+  screenshots included.
 - **Local network only.** No account, no relay server, no telemetry. The
   app ignores anything that does not come from a local-network address.
 - **The one exception is the update check,** which contacts github.com only
@@ -66,8 +68,8 @@ The rest of this page is the detail behind each point.
 | Pair, and hold an encrypted connection | Yes | |
 | Read keyboard and mouse input on the controlling machine | Yes | |
 | Inject keyboard and mouse input on the controlled machine | Yes | |
-| Read and set the text clipboard | Yes | |
-| Clipboard images, files, shared folders | No | Later milestones |
+| Read and set the clipboard: text and images | Yes | |
+| Copied files, file transfer, shared folders | No | Later milestones |
 
 Each row that says "planned" widens what a paired device can do to the other
 machine. This page will be updated as each one lands.
@@ -101,10 +103,27 @@ machine.
   1.5 seconds.
 
 **Clipboard.** While connected, each machine checks its clipboard a few
-times a second and sends newly copied text (up to 4 MB) to the other, which
-puts it on its own clipboard. This is automatic and cannot be turned off
-yet. It includes anything you copy from a password manager. What was on the
-clipboard before the machines connected is not sent.
+times a second and sends what was newly copied to the other, which puts it
+on its own clipboard: text up to 4 MB, or an image up to 32 MB. This is
+automatic and cannot be turned off yet. It includes anything you copy from
+a password manager, and any screenshot you take to the clipboard. What was
+on the clipboard before the machines connected is not sent.
+
+Images travel as PNG files, and the app contains no image code of its own:
+
+- Converting to and from PNG is done by the operating system's image
+  library (GDI+ on Windows, AppKit on macOS). So an image arriving from the
+  paired machine is decoded by that library, on Windows as soon as it
+  arrives and on macOS when you paste it. A flaw in the system's PNG decoder
+  would therefore be reachable by a paired device. It is not reachable by
+  anyone else: only an authenticated, paired device can send anything.
+- Before the system library sees the bytes, the app checks only that they
+  are framed as a PNG file. Anything else is dropped, so no other image
+  format's decoder is reachable this way.
+- On Windows an arriving image is also offered as an uncompressed bitmap,
+  because that is what most Windows programs paste. A PNG can describe a
+  picture far larger than its file, so above 40 million pixels the bitmap is
+  left out and only the PNG is offered.
 
 ## 2. Who it defends against
 
@@ -319,7 +338,8 @@ the Rust standard library.
 **Updates:** no dependencies; the transfer is done by the operating
 system's own `curl`.
 
-**Input and clipboard:** no dependencies. The Windows and macOS calls for
+**Input and clipboard:** no dependencies. Clipboard images are converted
+by the operating system's own image library. The Windows and macOS calls for
 hooks, injection and the clipboard are declared by hand in
 [`crates/lb-input`](crates/lb-input/src), rather than through binding
 crates. That code is necessarily `unsafe`; each use is commented with why

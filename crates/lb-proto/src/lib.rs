@@ -267,6 +267,12 @@ pub mod button {
 /// Largest clipboard text that is sent, in bytes.
 pub const MAX_CLIPBOARD: usize = 4 * 1024 * 1024;
 
+/// Largest clipboard image that is sent, in bytes of PNG.
+pub const MAX_CLIP_IMAGE: usize = 32 * 1024 * 1024;
+
+/// The eight bytes every PNG file starts with.
+pub const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
 /// Most clipboard bytes carried by one [`Message::ClipChunk`].
 pub const CLIP_CHUNK: usize = 32 * 1024;
 
@@ -321,6 +327,9 @@ pub enum Message {
     /// carrying the same `id`.
     ClipStart { id: u32, len: u32 },
     ClipChunk { id: u32, data: Vec<u8> },
+    /// As [`Message::ClipStart`], but what follows is a clipboard image: a
+    /// PNG file of `len` bytes.
+    ClipImage { id: u32, len: u32 },
 }
 
 const T_PING: u8 = 0x01;
@@ -337,6 +346,7 @@ const T_SCROLL: u8 = 0x15;
 const T_KEY: u8 = 0x16;
 const T_CLIP_START: u8 = 0x20;
 const T_CLIP_CHUNK: u8 = 0x21;
+const T_CLIP_IMAGE: u8 = 0x22;
 
 impl Message {
     pub fn encode(&self, out: &mut Vec<u8>) {
@@ -400,6 +410,11 @@ impl Message {
                 out.extend_from_slice(&id.to_be_bytes());
                 out.extend_from_slice(data);
             }
+            Message::ClipImage { id, len } => {
+                out.push(T_CLIP_IMAGE);
+                out.extend_from_slice(&id.to_be_bytes());
+                out.extend_from_slice(&len.to_be_bytes());
+            }
         }
     }
 
@@ -421,6 +436,7 @@ impl Message {
             T_KEY => Ok(Message::Key { usage: r.u16()?, down: r.u8()? != 0 }),
             T_CLIP_START => Ok(Message::ClipStart { id: r.u32()?, len: r.u32()? }),
             T_CLIP_CHUNK => Ok(Message::ClipChunk { id: r.u32()?, data: r.rest.to_vec() }),
+            T_CLIP_IMAGE => Ok(Message::ClipImage { id: r.u32()?, len: r.u32()? }),
             other => Err(DecodeError::UnknownType(other)),
         }
     }
@@ -558,6 +574,7 @@ mod tests {
             Message::ClipStart { id: 7, len: 70000 },
             Message::ClipChunk { id: 7, data: "h\u{e9}llo".as_bytes().to_vec() },
             Message::ClipChunk { id: 8, data: Vec::new() },
+            Message::ClipImage { id: 9, len: 33_000_000 },
         ];
         for m in all {
             let mut buf = Vec::new();

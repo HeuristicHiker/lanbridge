@@ -361,11 +361,65 @@ impl Carry {
     }
 }
 
+/// Returns the PNG file at the start of `bytes`, without anything that
+/// follows it, or `None` if `bytes` does not start with a whole PNG file.
+///
+/// This checks the file's framing only: the signature, and that its chunks
+/// run unbroken to the end marker. Decoding is left to the operating system.
+pub fn png_file(bytes: &[u8]) -> Option<&[u8]> {
+    if !bytes.starts_with(&lb_proto::PNG_SIGNATURE) {
+        return None;
+    }
+    let mut at = lb_proto::PNG_SIGNATURE.len();
+    loop {
+        // Each chunk: a four-byte length, a four-byte name, that many bytes
+        // of data, and a four-byte checksum.
+        let header = bytes.get(at..at.checked_add(8)?)?;
+        let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        let end = at.checked_add(12)?.checked_add(len)?;
+        if end > bytes.len() {
+            return None;
+        }
+        if &header[4..8] == b"IEND" {
+            return Some(&bytes[..end]);
+        }
+        at = end;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::rc::Rc;
+
+    #[test]
+    fn a_png_file_is_found_by_its_framing() {
+        // A signature, one chunk of three bytes and the end marker. The
+        // checksums are not looked at, so zeros do.
+        let mut png = lb_proto::PNG_SIGNATURE.to_vec();
+        png.extend_from_slice(&[0, 0, 0, 3]);
+        png.extend_from_slice(b"IDAT");
+        png.extend_from_slice(&[1, 2, 3, 0, 0, 0, 0]);
+        png.extend_from_slice(&[0, 0, 0, 0]);
+        png.extend_from_slice(b"IEND");
+        png.extend_from_slice(&[0, 0, 0, 0]);
+
+        assert_eq!(png_file(&png), Some(png.as_slice()));
+        // Clipboard memory can run on past the file.
+        let mut padded = png.clone();
+        padded.extend_from_slice(&[0; 100]);
+        assert_eq!(png_file(&padded), Some(png.as_slice()));
+
+        assert_eq!(png_file(&png[..png.len() - 1]), None, "cut short");
+        assert_eq!(png_file(&png[..12]), None, "no end marker");
+        assert_eq!(png_file(b"GIF89a, not a PNG at all"), None);
+        assert_eq!(png_file(&[]), None);
+        // A chunk claiming to be longer than everything that follows.
+        let mut lying = png.clone();
+        lying[8..12].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(png_file(&lying), None);
+    }
 
     #[derive(Debug, Clone, PartialEq)]
     enum Did {

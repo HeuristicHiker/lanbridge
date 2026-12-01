@@ -7,7 +7,7 @@
 //! while a socket is used. Every change ends with [`Inner::publish`], which
 //! pushes a fresh [`Snapshot`] to the UI if anything visible changed.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
@@ -181,6 +181,9 @@ struct Found {
 struct Conn {
     conn_id: u64,
     tx: mpsc::Sender<SessionEvent>,
+    /// Messages that wait for everything in `tx` to go first. See
+    /// [`Net::send_bulk`].
+    bulk: Arc<Mutex<VecDeque<Message>>>,
     we_initiated: bool,
     addr: SocketAddr,
     latency_ms: Option<u32>,
@@ -190,6 +193,8 @@ struct Conn {
 enum SessionEvent {
     Send(Message),
     Received(Result<Message, NetError>),
+    /// Something was added to the connection's bulk queue.
+    BulkWaiting,
     /// This connection was replaced by another to the same peer.
     Close,
 }
@@ -446,6 +451,19 @@ impl Net {
     pub fn send(&self, id: &str, message: Message) -> bool {
         let st = self.inner.lock();
         st.conns.get(id).is_some_and(|conn| conn.tx.send(SessionEvent::Send(message)).is_ok())
+    }
+
+    /// Queues messages that are large and in no hurry, such as the pieces of
+    /// a clipboard image. They are sent in order, one at a time, and only
+    /// when nothing given to [`Net::send`] is waiting, so a long transfer
+    /// never holds up the keyboard and mouse. Returns false if the peer is
+    /// not connected.
+    pub fn send_bulk(&self, id: &str, messages: impl IntoIterator<Item = Message>) -> bool {
+        let st = self.inner.lock();
+        st.conns.get(id).is_some_and(|conn| {
+            conn.bulk.lock().unwrap().extend(messages);
+            conn.tx.send(SessionEvent::BulkWaiting).is_ok()
+        })
     }
 
     /// Shows in the UI whether input is flowing to or from this peer:
@@ -971,6 +989,7 @@ impl Inner {
         let peer_id = to_hex(&handshake.peer_key);
         let conn_id = self.next_conn.fetch_add(1, Ordering::Relaxed);
         let (tx, events) = mpsc::channel();
+        let bulk: Arc<Mutex<VecDeque<Message>>> = Arc::default();
         // A second and third handle to the same socket: one to read from on
         // another thread, one to close it with when the session ends.
         let (read_half, closer) = match (stream.try_clone(), stream.try_clone()) {
@@ -1015,7 +1034,10 @@ impl Inner {
                 }
                 let _ = existing.tx.send(SessionEvent::Close);
             }
-            st.conns.insert(peer_id.clone(), Conn { conn_id, tx: tx.clone(), we_initiated, addr, latency_ms: None });
+            st.conns.insert(
+                peer_id.clone(),
+                Conn { conn_id, tx: tx.clone(), bulk: bulk.clone(), we_initiated, addr, latency_ms: None },
+            );
             st.errors.remove(&peer_id);
         }
         self.publish();
@@ -1033,8 +1055,41 @@ impl Inner {
         let mut ping_id = 0u32;
         let mut ping_sent = Instant::now();
         loop {
-            let wait = next_ping.saturating_duration_since(Instant::now());
-            match events.recv_timeout(wait) {
+            // Checked on every turn rather than only when the queue is
+            // quiet: during a long transfer the queue is never quiet, and a
+            // side that stops pinging looks dead to the other.
+            if Instant::now() >= next_ping {
+                ping_id = ping_id.wrapping_add(1);
+                ping_sent = Instant::now();
+                next_ping = ping_sent + PING_EVERY;
+                if writer.send(&Message::Ping { id: ping_id }).is_err() {
+                    break;
+                }
+            }
+            // With bulk waiting, only look at the queue; do not sleep on it.
+            let next_bulk = bulk.lock().unwrap().pop_front();
+            let wait = if next_bulk.is_some() {
+                Duration::ZERO
+            } else {
+                next_ping.saturating_duration_since(Instant::now())
+            };
+            let event = match events.try_recv() {
+                Ok(event) => Ok(event),
+                Err(mpsc::TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
+                Err(mpsc::TryRecvError::Empty) if wait.is_zero() => Err(RecvTimeoutError::Timeout),
+                Err(mpsc::TryRecvError::Empty) => events.recv_timeout(wait),
+            };
+            if let Some(message) = next_bulk {
+                if matches!(event, Err(RecvTimeoutError::Timeout)) {
+                    // Nothing else wants the connection: send one piece.
+                    if writer.send(&message).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                bulk.lock().unwrap().push_front(message);
+            }
+            match event {
                 Ok(SessionEvent::Send(message)) => {
                     if writer.send(&message).is_err() || message == Message::Bye {
                         break;
@@ -1097,14 +1152,8 @@ impl Inner {
                 Ok(SessionEvent::Received(Err(_))) | Ok(SessionEvent::Close) | Err(RecvTimeoutError::Disconnected) => {
                     break
                 }
-                Err(RecvTimeoutError::Timeout) => {
-                    ping_id = ping_id.wrapping_add(1);
-                    ping_sent = Instant::now();
-                    next_ping = ping_sent + PING_EVERY;
-                    if writer.send(&Message::Ping { id: ping_id }).is_err() {
-                        break;
-                    }
-                }
+                // The loop's next turn sends whatever is due.
+                Ok(SessionEvent::BulkWaiting) | Err(RecvTimeoutError::Timeout) => {}
             }
         }
 

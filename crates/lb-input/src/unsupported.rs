@@ -59,4 +59,12 @@ pub mod clipboard {
     pub fn write_text(_text: &str) -> bool {
         false
     }
+
+    pub fn read_image(_max: usize) -> Option<Vec<u8>> {
+        None
+    }
+
+    pub fn write_image(_png: &[u8]) -> bool {
+        false
+    }
 }

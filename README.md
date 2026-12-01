@@ -4,8 +4,9 @@ Share one keyboard, mouse and clipboard between a Windows PC and a Mac on the
 same network. No service, no driver, nothing that starts at boot: you open it
 on each machine when you want it, and quitting it leaves nothing running.
 
-> **Status: preview (milestone 1).** The two machines find each other, pair,
-> and share keyboard, mouse and text clipboard over an encrypted connection.
+> **Status: preview.** The two machines find each other, pair, and share
+> keyboard, mouse and clipboard (text and images) over an encrypted
+> connection.
 > The macOS side has had far less testing than the Windows side.
 
 **Security:** this tool is built to control a computer, so read
@@ -95,6 +96,21 @@ layout. The Windows key acts as Command and Alt as Option, and the other way
 round.
 
 Text you copy on one machine can be pasted on the other.
+
+### Sharing the clipboard
+
+While the two machines are connected, what you copy on one can be pasted on
+the other. There is nothing to switch on.
+
+- **Text**, up to 4 MB.
+- **Images**: a screenshot taken to the clipboard, or a picture copied from
+  a browser, an image editor or a document. Up to 32 MB as a PNG file, which
+  covers a 4K screenshot; anything larger is quietly not sent. A large image
+  takes a moment longer to arrive than text does.
+
+Copied files (from Explorer or Finder) are not sent. If you copy something
+that is both text and a picture, such as spreadsheet cells, the text is what
+arrives.
 
 ## Updating
 

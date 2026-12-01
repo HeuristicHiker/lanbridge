@@ -772,7 +772,12 @@ pub mod clipboard {
     #[link(name = "AppKit", kind = "framework")]
     extern "C" {
         static NSPasteboardTypeString: Ref;
+        static NSPasteboardTypePNG: Ref;
+        static NSPasteboardTypeTIFF: Ref;
     }
+
+    /// `NSBitmapImageFileTypePNG`.
+    const PNG_FILE_TYPE: usize = 4;
 
     #[link(name = "objc")]
     extern "C" {
@@ -878,6 +883,77 @@ pub mod clipboard {
                 }
                 send0(pb, c"clearContents");
                 send2(pb, c"setString:forType:", string, NSPasteboardTypeString) as usize & 0xff != 0
+            }
+        })
+        .unwrap_or(false)
+    }
+
+    // ---- Images ----
+    //
+    // Images cross the network as PNG. macOS screenshots are already PNG;
+    // most other things are copied as TIFF, which AppKit converts. No image
+    // code is added to the app.
+
+    /// The image on the clipboard as a PNG file, if there is one and it is
+    /// no larger than `max` bytes.
+    pub fn read_image(max: usize) -> Option<Vec<u8>> {
+        with_pasteboard(|pb| {
+            // SAFETY: dataForType: returns an NSData or nil.
+            // imageRepWithData: returns an image or nil, and
+            // representationUsingType:properties: takes an integer and a
+            // dictionary and returns an NSData or nil. `bytes` points to
+            // `length` bytes that live until the pool is popped, after the
+            // copy is made.
+            unsafe {
+                let mut data = send1(pb, c"dataForType:", NSPasteboardTypePNG);
+                if data.is_null() {
+                    let tiff = send1(pb, c"dataForType:", NSPasteboardTypeTIFF);
+                    let image_class = objc_getClass(c"NSBitmapImageRep".as_ptr());
+                    let dictionary_class = objc_getClass(c"NSDictionary".as_ptr());
+                    if tiff.is_null() || image_class.is_null() || dictionary_class.is_null() {
+                        return None;
+                    }
+                    let image = send1(image_class, c"imageRepWithData:", tiff);
+                    if image.is_null() {
+                        return None;
+                    }
+                    let no_options = send0(dictionary_class, c"dictionary");
+                    data = send2(image, c"representationUsingType:properties:", PNG_FILE_TYPE as Ref, no_options);
+                    if data.is_null() {
+                        return None;
+                    }
+                }
+                let len = send0(data, c"length") as usize;
+                let bytes = send0(data, c"bytes") as *const u8;
+                if bytes.is_null() || len == 0 || len > max {
+                    return None;
+                }
+                crate::png_file(std::slice::from_raw_parts(bytes, len)).map(<[u8]>::to_vec)
+            }
+        })
+        .flatten()
+    }
+
+    /// Puts a PNG file on the clipboard. Returns false, leaving the
+    /// clipboard alone, if it is not a picture macOS can decode.
+    pub fn write_image(png: &[u8]) -> bool {
+        let Some(png) = crate::png_file(png) else { return false };
+        with_pasteboard(|pb| {
+            // SAFETY: dataWithBytes:length: copies the bytes it is given;
+            // imageRepWithData: returns an image or nil; setData:forType:
+            // returns a BOOL in the low byte.
+            unsafe {
+                let data_class = objc_getClass(c"NSData".as_ptr());
+                let image_class = objc_getClass(c"NSBitmapImageRep".as_ptr());
+                if data_class.is_null() || image_class.is_null() {
+                    return false;
+                }
+                let data = send2(data_class, c"dataWithBytes:length:", png.as_ptr() as Ref, png.len() as Ref);
+                if data.is_null() || send1(image_class, c"imageRepWithData:", data).is_null() {
+                    return false;
+                }
+                send0(pb, c"clearContents");
+                send2(pb, c"setData:forType:", data, NSPasteboardTypePNG) as usize & 0xff != 0
             }
         })
         .unwrap_or(false)

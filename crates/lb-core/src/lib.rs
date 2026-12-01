@@ -11,10 +11,14 @@
 //! * On the **controlled** machine, it replays what arrives and hands
 //!   control back when the pointer is pushed out through the shared edge.
 //!   It hooks nothing.
-//! * On both, copied text is sent to the other machine's clipboard.
+//! * On both, copied text and images are sent to the other machine's
+//!   clipboard.
 //!
 //! Everything runs on one thread fed by a single queue, so there is exactly
-//! one place where the state can change.
+//! one place where the state can change. Reading and writing the clipboard
+//! itself is done by a second thread that reports back through that queue,
+//! because turning a large picture into a PNG takes long enough to be felt
+//! in the pointer otherwise.
 //!
 //! [`update`] is separate from all of that: checking for and downloading a
 //! newer build, only when asked.
@@ -29,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use lb_input::{clipboard, permissions, Capture, CaptureEvent, Injector, InputEvent};
 use lb_net::{Net, NetError, Options, Snapshot};
-use lb_proto::{Edge, Message, CLIP_CHUNK, MAX_CLIPBOARD};
+use lb_proto::{Edge, Message, CLIP_CHUNK, MAX_CLIPBOARD, MAX_CLIP_IMAGE, PNG_SIGNATURE};
 
 /// How often the clipboard is checked for something new.
 const CLIPBOARD_EVERY: Duration = Duration::from_millis(400);
@@ -47,6 +51,7 @@ enum Event {
     Capture(CaptureEvent),
     Peer(String, Message),
     State(Snapshot),
+    Clipboard(ClipDone),
     Stop,
 }
 
@@ -137,21 +142,125 @@ struct Bridge {
     last_error: Option<String>,
 }
 
-#[derive(Default)]
+/// Something that can be on the clipboard and is shared.
+enum Content {
+    Text(String),
+    /// A PNG file.
+    Image(Vec<u8>),
+}
+
+impl Content {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Content::Text(text) => text.as_bytes(),
+            Content::Image(png) => png,
+        }
+    }
+
+    /// Enough to tell whether two things are the same without keeping a
+    /// copy of a large picture around.
+    fn fingerprint(&self) -> Fingerprint {
+        // FNV-1a. This only spots repeats; nothing relies on it for safety.
+        let hash = self.bytes().iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| (hash ^ *byte as u64).wrapping_mul(0x0100_0000_01b3));
+        Fingerprint { image: matches!(self, Content::Image(_)), len: self.bytes().len(), hash }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Fingerprint {
+    image: bool,
+    len: usize,
+    hash: u64,
+}
+
+/// Work for the clipboard thread.
+enum ClipJob {
+    Read,
+    Write(Content),
+}
+
+/// The clipboard thread's report on one job.
+enum ClipDone {
+    /// What was on the clipboard, and its change counter just before it
+    /// was read.
+    Read { content: Option<Content>, count: u64 },
+    /// What was put on the clipboard, if that worked, and its change
+    /// counter afterwards.
+    Wrote { written: Option<Fingerprint>, count: u64 },
+}
+
 struct Clip {
     /// The clipboard's change counter when it was last looked at.
     seen: u64,
-    /// The text most recently sent or received, so a clipboard this side
+    /// What was most recently sent or received, so a clipboard this side
     /// just filled from the peer is not sent straight back.
-    synced: Option<String>,
+    synced: Option<Fingerprint>,
     checked: Option<Instant>,
     next_id: u32,
-    /// Text arriving in pieces: id, expected length, bytes so far.
-    incoming: Option<(u32, usize, Vec<u8>)>,
+    incoming: Option<Incoming>,
+    jobs: mpsc::Sender<ClipJob>,
+    /// Jobs the clipboard thread has not reported on yet. The clipboard is
+    /// not looked at while there are any, so this side never mistakes its
+    /// own half-finished write for something the user copied.
+    pending: u32,
+}
+
+/// Clipboard contents arriving in pieces.
+struct Incoming {
+    id: u32,
+    len: usize,
+    image: bool,
+    bytes: Vec<u8>,
+}
+
+/// Does each clipboard job in turn until the control thread goes away.
+fn clipboard_thread(jobs: mpsc::Receiver<ClipJob>, events: mpsc::Sender<Event>) {
+    for job in jobs {
+        let done = match job {
+            ClipJob::Read => {
+                let count = clipboard::change_count();
+                ClipDone::Read { content: read_clipboard(), count }
+            }
+            ClipJob::Write(content) => {
+                let ok = match &content {
+                    Content::Text(text) => clipboard::write_text(text),
+                    Content::Image(png) => clipboard::write_image(png),
+                };
+                ClipDone::Wrote { written: ok.then(|| content.fingerprint()), count: clipboard::change_count() }
+            }
+        };
+        if events.send(Event::Clipboard(done)).is_err() {
+            break;
+        }
+    }
+}
+
+/// What the clipboard holds that can be shared: text if there is any,
+/// otherwise a picture.
+fn read_clipboard() -> Option<Content> {
+    let text = clipboard::read_text().filter(|text| !text.is_empty());
+    // A browser's "copy image" puts the picture's address beside it as
+    // text. The picture is what was meant.
+    if text.as_deref().is_none_or(is_one_link) {
+        if let Some(png) = clipboard::read_image(MAX_CLIP_IMAGE) {
+            return Some(Content::Image(png));
+        }
+    }
+    text.filter(|text| text.len() <= MAX_CLIPBOARD).map(Content::Text)
+}
+
+/// True for text that is a single web or file address and nothing else.
+fn is_one_link(text: &str) -> bool {
+    let text = text.trim();
+    !text.contains(char::is_whitespace) && ["http://", "https://", "file://", "data:"].iter().any(|start| text.starts_with(start))
 }
 
 impl Bridge {
     fn new(net: Net, events: mpsc::Sender<Event>) -> Self {
+        // The clipboard thread ends when `jobs` is dropped with the bridge.
+        let (jobs, queue) = mpsc::channel();
+        let for_clipboard = events.clone();
+        spawn("lanbridge-clipboard", move || clipboard_thread(queue, for_clipboard));
         Bridge {
             net,
             events,
@@ -160,7 +269,7 @@ impl Bridge {
             injector: Injector::new(),
             link: None,
             mode: Mode::Idle,
-            clip: Clip::default(),
+            clip: Clip { seen: 0, synced: None, checked: None, next_id: 0, incoming: None, jobs, pending: 0 },
             last_error: None,
         }
     }
@@ -182,6 +291,7 @@ impl Bridge {
                     Event::Capture(event) => self.on_capture(event),
                     Event::Peer(from, message) => self.on_peer(&from, message),
                     Event::State(snapshot) => self.on_state(&snapshot),
+                    Event::Clipboard(done) => self.on_clipboard(done),
                     Event::Stop => stop = true,
                 }
             }
@@ -378,16 +488,17 @@ impl Bridge {
                 }
                 return;
             }
-            Message::ClipStart { id, len } => {
-                let len = len as usize;
-                self.clip.incoming = (len <= MAX_CLIPBOARD).then(|| (id, len, Vec::with_capacity(len)));
+            Message::ClipStart { id, len } | Message::ClipImage { id, len } => {
+                let image = matches!(message, Message::ClipImage { .. });
+                let (len, limit) = (len as usize, if image { MAX_CLIP_IMAGE } else { MAX_CLIPBOARD });
+                self.clip.incoming = (len <= limit).then(|| Incoming { id, len, image, bytes: Vec::with_capacity(len) });
                 self.finish_clipboard();
                 return;
             }
             Message::ClipChunk { id, data } => {
-                if let Some((expected, len, bytes)) = &mut self.clip.incoming {
-                    if *expected == id && bytes.len() + data.len() <= *len {
-                        bytes.extend_from_slice(&data);
+                if let Some(incoming) = &mut self.clip.incoming {
+                    if incoming.id == id && incoming.bytes.len() + data.len() <= incoming.len {
+                        incoming.bytes.extend_from_slice(&data);
                     } else {
                         self.clip.incoming = None;
                     }
@@ -411,29 +522,44 @@ impl Bridge {
         }
     }
 
+    /// Once everything the peer announced has arrived, hands it to the
+    /// clipboard thread to be put on this machine's clipboard.
     fn finish_clipboard(&mut self) {
-        let complete = self.clip.incoming.as_ref().is_some_and(|(_, len, bytes)| bytes.len() == *len);
-        if !complete {
+        if !self.clip.incoming.as_ref().is_some_and(|incoming| incoming.bytes.len() == incoming.len) {
             return;
         }
-        let Some((_, _, bytes)) = self.clip.incoming.take() else { return };
-        let Ok(text) = String::from_utf8(bytes) else { return };
-        if text.is_empty() || self.clip.synced.as_deref() == Some(text.as_str()) {
+        let Some(incoming) = self.clip.incoming.take() else { return };
+        let content = if incoming.image {
+            // Anything else is not given to the system's image code at all.
+            if !incoming.bytes.starts_with(&PNG_SIGNATURE) {
+                return;
+            }
+            Content::Image(incoming.bytes)
+        } else {
+            match String::from_utf8(incoming.bytes) {
+                Ok(text) if !text.is_empty() => Content::Text(text),
+                _ => return,
+            }
+        };
+        if self.clip.synced == Some(content.fingerprint()) {
             return;
         }
-        if clipboard::write_text(&text) {
-            self.clip.synced = Some(text);
-            self.clip.seen = clipboard::change_count();
+        self.give_clipboard_thread(ClipJob::Write(content));
+    }
+
+    fn give_clipboard_thread(&mut self, job: ClipJob) {
+        if self.clip.jobs.send(job).is_ok() {
+            self.clip.pending += 1;
         }
     }
 
-    /// Sends newly copied text to the peer.
+    /// Asks for the clipboard to be read if something new has been copied.
     fn share_clipboard(&mut self) {
         if self.clip.checked.is_some_and(|at| at.elapsed() < CLIPBOARD_EVERY) {
             return;
         }
         self.clip.checked = Some(Instant::now());
-        if self.link.is_none() {
+        if self.link.is_none() || self.clip.pending > 0 {
             return;
         }
         let count = clipboard::change_count();
@@ -441,17 +567,38 @@ impl Bridge {
             return;
         }
         self.clip.seen = count;
-        let Some(text) = clipboard::read_text() else { return };
-        if text.is_empty() || text.len() > MAX_CLIPBOARD || self.clip.synced.as_deref() == Some(text.as_str()) {
-            return;
+        self.give_clipboard_thread(ClipJob::Read);
+    }
+
+    fn on_clipboard(&mut self, done: ClipDone) {
+        self.clip.pending = self.clip.pending.saturating_sub(1);
+        match done {
+            ClipDone::Wrote { written, count } => {
+                if let Some(fingerprint) = written {
+                    self.clip.synced = Some(fingerprint);
+                    self.clip.seen = count;
+                }
+            }
+            ClipDone::Read { content, count } => {
+                self.clip.seen = count;
+                let (Some(content), Some(link)) = (content, &self.link) else { return };
+                let fingerprint = content.fingerprint();
+                if self.clip.synced == Some(fingerprint) {
+                    return;
+                }
+                self.clip.next_id = self.clip.next_id.wrapping_add(1);
+                let id = self.clip.next_id;
+                let len = content.bytes().len() as u32;
+                let start = match content {
+                    Content::Text(_) => Message::ClipStart { id, len },
+                    Content::Image(_) => Message::ClipImage { id, len },
+                };
+                let pieces = content.bytes().chunks(CLIP_CHUNK).map(|piece| Message::ClipChunk { id, data: piece.to_vec() });
+                // Sent behind any keyboard and mouse traffic, in order.
+                self.net.send_bulk(&link.id, std::iter::once(start).chain(pieces));
+                self.clip.synced = Some(fingerprint);
+            }
         }
-        self.clip.next_id = self.clip.next_id.wrapping_add(1);
-        let id = self.clip.next_id;
-        self.send(Message::ClipStart { id, len: text.len() as u32 });
-        for chunk in text.as_bytes().chunks(CLIP_CHUNK) {
-            self.send(Message::ClipChunk { id, data: chunk.to_vec() });
-        }
-        self.clip.synced = Some(text);
     }
 }
 
@@ -494,6 +641,25 @@ mod tests {
                 _ => "other".into(),
             })
             .collect()
+    }
+
+    #[test]
+    fn only_a_lone_address_counts_as_a_link() {
+        assert!(is_one_link("https://example.com/cat.png"));
+        assert!(is_one_link("  file:///Users/me/Desktop/shot.png\n"));
+        assert!(!is_one_link("see https://example.com/cat.png"));
+        assert!(!is_one_link("https://example.com/a https://example.com/b"));
+        assert!(!is_one_link("example.com"));
+        assert!(!is_one_link(""));
+    }
+
+    #[test]
+    fn a_fingerprint_tells_text_from_a_picture_with_the_same_bytes() {
+        let text = Content::Text("same".into());
+        let image = Content::Image(b"same".to_vec());
+        assert!(text.fingerprint() == Content::Text("same".into()).fingerprint());
+        assert!(text.fingerprint() != image.fingerprint());
+        assert!(text.fingerprint() != Content::Text("samf".into()).fingerprint());
     }
 
     #[test]

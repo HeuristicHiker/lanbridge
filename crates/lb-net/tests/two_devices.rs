@@ -319,3 +319,50 @@ fn input_messages_reach_the_other_device_in_order() {
     assert_eq!(a.net.snapshot().peers[0].activity, "controlling");
     cleanup([a, b]);
 }
+
+#[test]
+fn bulk_messages_arrive_in_order_and_let_input_overtake_them() {
+    use lb_proto::{Message, CLIP_CHUNK};
+    let mut suffix = [0u8; 8];
+    getrandom::fill(&mut suffix).unwrap();
+    let b_dir = std::env::temp_dir().join(format!("lanbridge-test-b-{}", u64::from_le_bytes(suffix)));
+    let (received, inbox) = std::sync::mpsc::channel();
+    let a = Device::start("a");
+    let b_net = Net::start(Options {
+        dir: b_dir.clone(),
+        build: "test".into(),
+        discovery: false,
+        on_activate: None,
+        on_message: Some(Box::new(move |_from, message| received.send(message).unwrap())),
+    })
+    .unwrap();
+    let b = Device { changes: b_net.subscribe(), net: b_net, dir: b_dir };
+
+    b.net.start_pairing();
+    a.net.pair_with(&b.addr(), &b.code()).unwrap();
+    let on_a = a.until("a connected", connected);
+    b.until("b connected", connected);
+    let b_id = on_a.peers[0].id.clone();
+
+    // As much as the largest clipboard image, each piece different.
+    const PIECES: usize = 1024;
+    let piece = |n: usize| Message::ClipChunk { id: 7, data: vec![n as u8; CLIP_CHUNK] };
+    assert!(!a.net.send_bulk("not a peer", [Message::Leave]));
+    assert!(a.net.send_bulk(&b_id, std::iter::once(Message::ClipImage { id: 7, len: (PIECES * CLIP_CHUNK) as u32 }).chain((0..PIECES).map(piece))));
+    // A key pressed just after the transfer was queued.
+    let key = Message::Key { usage: 4, down: true };
+    assert!(a.net.send(&b_id, key.clone()));
+
+    let got: Vec<Message> = (0..PIECES + 2).map(|_| inbox.recv_timeout(Duration::from_secs(20)).unwrap()).collect();
+    let key_at = got.iter().position(|m| *m == key).expect("the key arrives");
+    assert!(key_at < PIECES / 2, "the key waited behind {key_at} of {PIECES} pieces");
+    let bulk: Vec<&Message> = got.iter().filter(|m| **m != key).collect();
+    assert_eq!(*bulk[0], Message::ClipImage { id: 7, len: (PIECES * CLIP_CHUNK) as u32 });
+    for (n, message) in bulk[1..].iter().enumerate() {
+        assert!(**message == piece(n), "piece {n} is out of place");
+    }
+
+    // The connection came through it.
+    assert!(connected(&a.net.snapshot()) && connected(&b.net.snapshot()));
+    cleanup([a, b]);
+}

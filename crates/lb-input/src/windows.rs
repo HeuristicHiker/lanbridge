@@ -156,6 +156,8 @@ extern "system" {
     fn GetClipboardData(format: u32) -> isize;
     fn SetClipboardData(format: u32, handle: isize) -> isize;
     fn GetClipboardSequenceNumber() -> u32;
+    fn RegisterClipboardFormatW(name: *const u16) -> u32;
+    fn IsClipboardFormatAvailable(format: u32) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -254,6 +256,8 @@ const SM_YVIRTUALSCREEN: i32 = 77;
 const SM_CXVIRTUALSCREEN: i32 = 78;
 const SM_CYVIRTUALSCREEN: i32 = 79;
 
+const CF_BITMAP: u32 = 2;
+const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
 const GMEM_MOVEABLE: u32 = 0x0002;
 
@@ -933,6 +937,351 @@ pub mod clipboard {
                 GlobalFree(handle);
             }
             taken
+        }
+    }
+
+    // ---- Images ----
+    //
+    // Images cross the network as PNG. Windows programs mostly exchange
+    // bitmaps instead, so both are handled: reading prefers a PNG another
+    // program has already put there and otherwise encodes the bitmap, and
+    // writing offers the PNG together with a bitmap decoded from it.
+    //
+    // The encoding and decoding are done by GDI+, the image library that is
+    // part of Windows, so no image code is added to the app.
+
+    #[repr(C)]
+    struct StartupInput {
+        version: u32,
+        debug_callback: *const c_void,
+        suppress_background_thread: i32,
+        suppress_external_codecs: i32,
+    }
+
+    #[repr(C)]
+    struct Guid(u32, u16, u16, [u8; 8]);
+
+    #[repr(C)]
+    struct PixelRect {
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    }
+
+    #[repr(C)]
+    struct LockedPixels {
+        width: u32,
+        height: u32,
+        stride: i32,
+        format: i32,
+        first_row: *mut u8,
+        reserved: usize,
+    }
+
+    #[link(name = "gdiplus")]
+    extern "system" {
+        fn GdiplusStartup(token: *mut usize, input: *const StartupInput, output: *mut c_void) -> i32;
+        fn GdipCreateBitmapFromHBITMAP(bitmap: isize, palette: isize, out: *mut *mut c_void) -> i32;
+        fn GdipCreateBitmapFromStream(stream: *mut c_void, out: *mut *mut c_void) -> i32;
+        fn GdipSaveImageToStream(image: *mut c_void, stream: *mut c_void, encoder: *const Guid, params: *const c_void) -> i32;
+        fn GdipGetImageWidth(image: *mut c_void, width: *mut u32) -> i32;
+        fn GdipGetImageHeight(image: *mut c_void, height: *mut u32) -> i32;
+        fn GdipBitmapLockBits(bitmap: *mut c_void, rect: *const PixelRect, mode: u32, format: i32, out: *mut LockedPixels) -> i32;
+        fn GdipBitmapUnlockBits(bitmap: *mut c_void, locked: *mut LockedPixels) -> i32;
+        fn GdipDisposeImage(image: *mut c_void) -> i32;
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CreateStreamOnHGlobal(memory: isize, free_on_release: i32, stream: *mut *mut c_void) -> i32;
+        fn GetHGlobalFromStream(stream: *mut c_void, memory: *mut isize) -> i32;
+    }
+
+    /// GDI+'s built-in PNG encoder.
+    const PNG_ENCODER: Guid = Guid(0x557C_F406, 0x1A04, 0x11D3, [0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E]);
+    const LOCK_FOR_READING: u32 = 1;
+    /// Four bytes a pixel: blue, green, red, alpha.
+    const FORMAT_32_BIT_ARGB: i32 = 0x0026_200A;
+    const DIB_HEADER: usize = 40;
+
+    /// Largest image that is also offered as a bitmap, in pixels. A bitmap
+    /// takes four bytes a pixel, so a small PNG can describe an enormous
+    /// one. Past this, only the PNG is put on the clipboard.
+    const MAX_BITMAP_PIXELS: u64 = 40_000_000;
+
+    /// Starts GDI+ the first time an image is handled. It stays loaded until
+    /// the process ends.
+    fn gdiplus() -> bool {
+        static STARTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *STARTED.get_or_init(|| {
+            let input =
+                StartupInput { version: 1, debug_callback: std::ptr::null(), suppress_background_thread: 0, suppress_external_codecs: 1 };
+            let mut token = 0usize;
+            // SAFETY: both pointers are valid for the call; no output
+            // structure is wanted because the background thread is allowed.
+            unsafe { GdiplusStartup(&mut token, &input, std::ptr::null_mut()) == 0 }
+        })
+    }
+
+    /// The clipboard format programs use for PNG data. It has no fixed
+    /// number; Windows hands out the same one to everyone who asks by name.
+    fn png_format() -> u32 {
+        let name: Vec<u16> = "PNG".encode_utf16().chain(Some(0)).collect();
+        // SAFETY: the name is NUL-terminated.
+        unsafe { RegisterClipboardFormatW(name.as_ptr()) }
+    }
+
+    /// Calls the method at `index` in a COM object's table of functions.
+    ///
+    /// # Safety
+    /// `object` must be a live COM object whose method at `index` has the
+    /// signature `F`.
+    unsafe fn method<F: Copy>(object: *mut c_void, index: usize) -> F {
+        // SAFETY: a COM object starts with a pointer to its function table.
+        unsafe {
+            let table = *(object as *const *const *const c_void);
+            std::mem::transmute_copy(&*table.add(index))
+        }
+    }
+
+    /// A stream of bytes in memory, as GDI+ wants its files.
+    struct Stream(*mut c_void);
+
+    impl Stream {
+        /// An empty stream, or one holding a copy of `bytes`.
+        fn new(bytes: &[u8]) -> Option<Stream> {
+            // SAFETY: the stream takes ownership of the memory handle and
+            // frees it when released; on failure it is freed here.
+            unsafe {
+                let memory = if bytes.is_empty() { 0 } else { global_from(bytes)? };
+                let mut stream = std::ptr::null_mut();
+                if CreateStreamOnHGlobal(memory, 1, &mut stream) < 0 || stream.is_null() {
+                    if memory != 0 {
+                        GlobalFree(memory);
+                    }
+                    return None;
+                }
+                Some(Stream(stream))
+            }
+        }
+
+        /// Everything written to the stream so far.
+        fn contents(&self) -> Option<Vec<u8>> {
+            type Seek = unsafe extern "system" fn(*mut c_void, i64, u32, *mut u64) -> i32;
+            const FROM_END: u32 = 2;
+            // SAFETY: Seek is the sixth method of IStream. The memory handle
+            // belongs to the stream, which outlives this call, and no more
+            // is read from it than the stream says it holds.
+            unsafe {
+                let mut len = 0u64;
+                if method::<Seek>(self.0, 5)(self.0, 0, FROM_END, &mut len) < 0 {
+                    return None;
+                }
+                let mut memory = 0isize;
+                if GetHGlobalFromStream(self.0, &mut memory) < 0 || memory == 0 {
+                    return None;
+                }
+                let len = (len as usize).min(GlobalSize(memory));
+                let data = GlobalLock(memory) as *const u8;
+                if data.is_null() {
+                    return None;
+                }
+                let bytes = std::slice::from_raw_parts(data, len).to_vec();
+                GlobalUnlock(memory);
+                Some(bytes)
+            }
+        }
+    }
+
+    impl Drop for Stream {
+        fn drop(&mut self) {
+            type Release = unsafe extern "system" fn(*mut c_void) -> u32;
+            // SAFETY: Release is the third method of every COM object.
+            unsafe {
+                method::<Release>(self.0, 2)(self.0);
+            }
+        }
+    }
+
+    /// Copies `bytes` into memory the clipboard can take ownership of.
+    ///
+    /// # Safety
+    /// The caller must give the handle to something that frees it, or free it.
+    unsafe fn global_from(bytes: &[u8]) -> Option<isize> {
+        // SAFETY: the allocation is as large as what is copied into it.
+        unsafe {
+            let handle = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1));
+            if handle == 0 {
+                return None;
+            }
+            let data = GlobalLock(handle) as *mut u8;
+            if data.is_null() {
+                GlobalFree(handle);
+                return None;
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
+            GlobalUnlock(handle);
+            Some(handle)
+        }
+    }
+
+    /// Copies the bytes behind a clipboard handle.
+    ///
+    /// # Safety
+    /// The clipboard must be open and `handle` must have come from it.
+    unsafe fn copy_global(handle: isize) -> Option<Vec<u8>> {
+        if handle == 0 {
+            return None;
+        }
+        // SAFETY: the handle is locked while read, and no more is read than
+        // the allocation holds.
+        unsafe {
+            let data = GlobalLock(handle) as *const u8;
+            if data.is_null() {
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts(data, GlobalSize(handle)).to_vec();
+            GlobalUnlock(handle);
+            Some(bytes)
+        }
+    }
+
+    /// The image on the clipboard as a PNG file, if there is one and it is
+    /// no larger than `max` bytes.
+    pub fn read_image(max: usize) -> Option<Vec<u8>> {
+        if !open() {
+            return None;
+        }
+        // SAFETY: the clipboard is open, and its handles stay valid until it
+        // is closed. The GDI+ bitmap made from the clipboard's bitmap is a
+        // copy, and is disposed of here.
+        let png = unsafe {
+            let mut png = None;
+            let format = png_format();
+            if format != 0 && IsClipboardFormatAvailable(format) != 0 {
+                // Clipboard memory can be longer than what was put in it.
+                png = copy_global(GetClipboardData(format)).and_then(|bytes| crate::png_file(&bytes).map(<[u8]>::to_vec));
+            }
+            let mut bitmap = std::ptr::null_mut();
+            if png.is_none() && IsClipboardFormatAvailable(CF_BITMAP) != 0 && gdiplus() {
+                let handle = GetClipboardData(CF_BITMAP);
+                if handle != 0 && GdipCreateBitmapFromHBITMAP(handle, 0, &mut bitmap) != 0 {
+                    bitmap = std::ptr::null_mut();
+                }
+            }
+            CloseClipboard();
+            if !bitmap.is_null() {
+                png = Stream::new(&[]).and_then(|stream| {
+                    (GdipSaveImageToStream(bitmap, stream.0, &PNG_ENCODER, std::ptr::null()) == 0).then(|| stream.contents()).flatten()
+                });
+                GdipDisposeImage(bitmap);
+            }
+            png
+        };
+        png.filter(|png| png.len() <= max)
+    }
+
+    /// Decodes a PNG into the bitmap layout Windows programs paste from:
+    /// a 40-byte header, then rows from the bottom up, four bytes a pixel.
+    /// `Ok(None)` means the picture is real but too large to offer that way.
+    fn bitmap_from_png(png: &[u8]) -> Result<Option<Vec<u8>>, ()> {
+        if !gdiplus() {
+            return Err(());
+        }
+        let stream = Stream::new(png).ok_or(())?;
+        // SAFETY: the stream outlives the bitmap that reads from it. The
+        // locked pixels are read only inside the rectangle asked for, row by
+        // row at the stride GDI+ reports, and unlocked before disposal.
+        unsafe {
+            let mut bitmap = std::ptr::null_mut();
+            if GdipCreateBitmapFromStream(stream.0, &mut bitmap) != 0 || bitmap.is_null() {
+                return Err(());
+            }
+            let (mut width, mut height) = (0u32, 0u32);
+            GdipGetImageWidth(bitmap, &mut width);
+            GdipGetImageHeight(bitmap, &mut height);
+            let pixels = width as u64 * height as u64;
+            let result = if pixels == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
+                Err(())
+            } else if pixels > MAX_BITMAP_PIXELS {
+                Ok(None)
+            } else {
+                let rect = PixelRect { x: 0, y: 0, width: width as i32, height: height as i32 };
+                let mut locked: LockedPixels = std::mem::zeroed();
+                if GdipBitmapLockBits(bitmap, &rect, LOCK_FOR_READING, FORMAT_32_BIT_ARGB, &mut locked) != 0 {
+                    Err(())
+                } else {
+                    let (w, h) = (width as usize, height as usize);
+                    let mut dib = vec![0u8; DIB_HEADER + w * h * 4];
+                    dib[0..4].copy_from_slice(&(DIB_HEADER as u32).to_le_bytes());
+                    dib[4..8].copy_from_slice(&(width as i32).to_le_bytes());
+                    dib[8..12].copy_from_slice(&(height as i32).to_le_bytes());
+                    dib[12..14].copy_from_slice(&1u16.to_le_bytes()); // planes
+                    dib[14..16].copy_from_slice(&32u16.to_le_bytes()); // bits a pixel
+                    dib[20..24].copy_from_slice(&((w * h * 4) as u32).to_le_bytes());
+                    for row in 0..h {
+                        let from = std::slice::from_raw_parts(locked.first_row.offset(locked.stride as isize * row as isize), w * 4);
+                        let start = DIB_HEADER + (h - 1 - row) * w * 4;
+                        flatten_row(from, &mut dib[start..start + w * 4]);
+                    }
+                    GdipBitmapUnlockBits(bitmap, &mut locked);
+                    Ok(Some(dib))
+                }
+            };
+            GdipDisposeImage(bitmap);
+            result
+        }
+    }
+
+    /// Copies one row of pixels, putting anything see-through on white.
+    /// Programs disagree about whether a plain bitmap's fourth byte means
+    /// transparency, so the bitmap is made fully opaque; the PNG offered
+    /// beside it keeps the real thing.
+    fn flatten_row(from: &[u8], to: &mut [u8]) {
+        for (src, dst) in from.as_chunks::<4>().0.iter().zip(to.as_chunks_mut::<4>().0) {
+            let alpha = src[3] as u32;
+            if alpha == 255 {
+                *dst = *src;
+            } else {
+                for c in 0..3 {
+                    dst[c] = ((src[c] as u32 * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
+                }
+                dst[3] = 255;
+            }
+        }
+    }
+
+    /// Puts a PNG file on the clipboard, as PNG and as a bitmap. Returns
+    /// false, leaving the clipboard alone, if it is not a picture Windows
+    /// can decode.
+    pub fn write_image(png: &[u8]) -> bool {
+        let Some(png) = crate::png_file(png) else { return false };
+        let Ok(bitmap) = bitmap_from_png(png) else { return false };
+        // SAFETY: each handle is either taken by the clipboard, which then
+        // owns it, or freed here.
+        unsafe {
+            let png_handle = global_from(png).unwrap_or(0);
+            let bitmap_handle = bitmap.as_deref().and_then(|b| global_from(b)).unwrap_or(0);
+            let opened = (png_handle != 0 || bitmap_handle != 0) && open();
+            let mut written = false;
+            if opened {
+                EmptyClipboard();
+            }
+            for (format, handle) in [(png_format(), png_handle), (CF_DIB, bitmap_handle)] {
+                if handle == 0 {
+                    continue;
+                }
+                if opened && format != 0 && SetClipboardData(format, handle) != 0 {
+                    written = true;
+                } else {
+                    GlobalFree(handle);
+                }
+            }
+            if opened {
+                CloseClipboard();
+            }
+            written
         }
     }
 }
