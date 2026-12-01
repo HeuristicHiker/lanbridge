@@ -1,0 +1,341 @@
+# Security
+
+lanbridge exists to let one machine type and move the mouse on another. This
+page says what protects that, what does not, and what you are trusting when
+you run it.
+
+## TL;DR
+
+- **Status.** Preview. This build pairs and connects two machines; it does
+  **not** capture or inject input yet. Nothing here has had an outside
+  security audit.
+- **Treat pairing like handing over your keyboard.** Once input sharing
+  lands, a paired device can do anything you can do at the keyboard. Pair
+  only your own machines.
+- **Local network only.** No account, no relay server, no telemetry, no
+  update check. The app ignores anything that does not come from a
+  local-network address.
+- **Pairing** needs a six digit code read off the other screen. An attacker
+  on your network gets one guess per attempt, each wrong guess changes the
+  code, and five wrong guesses close pairing.
+- **Everything between paired machines is encrypted** and both ends prove who
+  they are on every connection. A device that is not paired is disconnected
+  before anything it sends is processed.
+- **Nothing runs when it is closed.** No service, driver, login item or
+  scheduled task. Quitting ends every thread and closes every port.
+- **The device key is a file in your user profile, not encrypted.** Any
+  program running as you can read it. lanbridge does not defend against
+  malware already on your machine.
+- **Dependencies.** The core uses third-party code for cryptography only.
+  The window is still drawn by Tauri (about 210 more crates on Windows),
+  which is planned to be replaced. Every version is pinned with a checksum;
+  none of it has been audited line by line.
+- **Builds are unsigned** and made by GitHub Actions from this repository.
+  If you do not want to trust that, build from source.
+- **Use it only on networks you trust,** and allow it through the Windows
+  firewall on *private* networks only.
+
+The rest of this page is the detail behind each point.
+
+## Contents
+
+1. [What the app can do](#1-what-the-app-can-do)
+2. [Who it defends against](#2-who-it-defends-against)
+3. [Network exposure](#3-network-exposure)
+4. [Pairing](#4-pairing)
+5. [Sessions](#5-sessions)
+6. [Discovery](#6-discovery)
+7. [What is stored on disk](#7-what-is-stored-on-disk)
+8. [Process and privileges](#8-process-and-privileges)
+9. [The window](#9-the-window)
+10. [Dependencies and supply chain](#10-dependencies-and-supply-chain)
+11. [Builds and distribution](#11-builds-and-distribution)
+12. [Known limits](#12-known-limits)
+13. [Reporting a problem](#13-reporting-a-problem)
+
+## 1. What the app can do
+
+| | This build | Planned |
+|---|---|---|
+| Find other lanbridge devices on the LAN | Yes | |
+| Pair, and hold an encrypted connection | Yes | |
+| Read keyboard and mouse input on the controlling machine | No | Milestone 1b |
+| Inject keyboard and mouse input on the controlled machine | No | Milestone 1b |
+| Read and set the text clipboard | No | Milestone 1b |
+| Send files, share a folder | No | Later milestones |
+
+Each row that says "planned" widens what a paired device can do to the other
+machine. This page will be updated as each one lands.
+
+## 2. Who it defends against
+
+**In scope**
+
+- Someone on the same network who can watch, replay, change or inject
+  traffic, or run their own copy of lanbridge. They must not be able to pair
+  without the code, read or alter a session, or impersonate a paired device.
+- Anything on the internet. It must not be able to talk to the app at all.
+
+**Out of scope**
+
+- **Malware or another person using your account.** Any program running as
+  you can already read your keystrokes, inject input and read lanbridge's
+  key file. lanbridge adds nothing an attacker in that position lacks.
+- **A paired device that has been compromised.** Pairing is full trust.
+- **Someone with physical access** to an unlocked machine.
+- **Flaws in the operating system, WebView2 or WebKit.**
+
+## 3. Network exposure
+
+While the app is open it holds three sockets. It makes no other
+connections: nothing goes to the internet.
+
+| Port | Protocol | Purpose | Who can reach it |
+|---|---|---|---|
+| Random, chosen on first run, kept in `settings.conf` | TCP, all interfaces | Pairing and sessions | Anything that can reach the machine; only local-network sources are answered |
+| 47600 | UDP, all interfaces | Hearing discovery broadcasts | Same |
+| Random, new each run | UDP, main LAN interface | Sending discovery broadcasts and hearing the replies | Same |
+
+What an unauthenticated sender can make the app do:
+
+- **TCP.** Read 5 bytes. If they are not a valid preamble, or the source is
+  not a local-network address (loopback, 10/8, 172.16/12, 192.168/16,
+  169.254/16), the connection is closed. Otherwise:
+  - *Pairing request:* dropped at once unless a pairing code is on screen.
+    If one is, the app runs one SPAKE2 step and reads one Noise message,
+    which fails without the code.
+  - *Session request:* reads a 32 byte public key. If it is not a paired
+    key, the connection is closed without a reply. If it is, one Noise
+    message is read, which fails unless the sender holds the matching
+    private key.
+  - *"Show your window" request:* accepted only from the same machine. It
+    brings the window forward and does nothing else.
+  - Every handshake has an 8 second deadline, and no message can be larger
+    than 65,535 bytes.
+- **UDP.** Parse one fixed-layout packet of at most about 110 bytes and
+  possibly send one packet of the same size back to the sender, at most once
+  per second per sender. It cannot be used to amplify traffic.
+
+**On networks you do not control** (hotel, café, conference), other people's
+machines are "local network" too. They still cannot pair or connect, but
+they can see that you run lanbridge and can send it packets. Prefer not to
+run it there. On Windows, allow it through the firewall for *private*
+networks only, so it is unreachable when Windows classes the network as
+public.
+
+VPN and overlay networks (for example Tailscale's 100.64/10 range) are not
+treated as local, so lanbridge does not work across them.
+
+## 4. Pairing
+
+Pairing is how two devices learn each other's long-term public key. It is
+open only while a code is on screen: two minutes, or until used or closed.
+
+The code is six digits, about 20 bits. That is far too little to use as a
+key, so it is never used as one. Instead:
+
+1. Both sides run **SPAKE2** (a password-authenticated key exchange) with
+   the code as the password. This gives them a strong shared key only if
+   they used the same code. Someone who records the exchange learns nothing
+   they can test guesses against offline, and someone who takes part in it
+   gets exactly one guess.
+2. That shared key becomes the pre-shared key of a **`Noise_XXpsk0`**
+   handshake (X25519, ChaCha20-Poly1305, BLAKE2s). The handshake carries
+   each device's public key and name, encrypted. Its first message is
+   already keyed by the code, so a wrong guess fails before the device
+   showing the code has revealed anything.
+3. The device showing the code saves the other's key, then confirms. The
+   other device saves only after that confirmation.
+
+Limits on guessing: a failed attempt replaces the code on screen and shows a
+notice. Five failures close pairing. An attacker who keeps trying has, at
+best, five one-in-a-million chances per time you open pairing, and you see a
+notice each time.
+
+Someone in the middle of the connection (for example by answering discovery
+with their own address) cannot pair as either side without the code, for the
+same reason.
+
+The code is generated from the operating system's random source.
+
+Code: [`crates/lb-net/src/pairing.rs`](crates/lb-net/src/pairing.rs).
+
+## 5. Sessions
+
+Every connection between paired devices starts with a **`Noise_KK`**
+handshake (X25519, ChaCha20-Poly1305, BLAKE2s):
+
+- **Both ends are authenticated.** Each side must hold the private key that
+  matches the public key the other paired with.
+- **Each session has fresh keys.** Recording traffic and later stealing a
+  device key does not decrypt past sessions.
+- **Replayed, dropped or reordered messages end the session.** Each
+  direction counts its messages and uses the count as the encryption nonce.
+- The dialling device sends its public key in the clear first, so the other
+  knows which paired device to expect. That is an identifier, not a secret.
+
+A peer that is silent for 1.5 seconds is treated as gone and the connection
+is dropped.
+
+Code: [`crates/lb-net/src/session.rs`](crates/lb-net/src/session.rs). Wire
+format: [`crates/lb-proto/src/lib.rs`](crates/lb-proto/src/lib.rs).
+
+## 6. Discovery
+
+Each device broadcasts a small packet on the LAN every five seconds, and
+answers the ones it hears. The packet holds the device's name, operating
+system, public key and TCP port.
+
+- **It is not authenticated and does not need to be.** The most a forged
+  packet can do is make a device try to connect somewhere, and the session
+  handshake there only succeeds for a device holding a paired key. A forged
+  packet can delay a connection; it cannot hijack one.
+- **The address a device is reached at** is taken from where its packet
+  actually came from, not from anything written in it.
+- **It is visible.** Anyone on the same network can see that a machine runs
+  lanbridge, and its name.
+
+Code: [`crates/lb-net/src/discovery.rs`](crates/lb-net/src/discovery.rs).
+
+## 7. What is stored on disk
+
+Everything machine-specific lives in the per-user settings folder
+(`%APPDATA%\lanbridge` on Windows, `~/Library/Application Support/lanbridge`
+on macOS). Nothing machine-specific is in this repository.
+
+| File | Contents | Sensitive? |
+|---|---|---|
+| `identity.key` | This device's private and public key | **Yes.** Not encrypted. Readable by you (and by anything running as you). On macOS it is created with owner-only permissions; on Windows it relies on your profile folder's permissions. |
+| `settings.conf` | Listening port; for each paired device its public key, name and last address | Low. Public keys are not secret. |
+| `lanbridge.lock` | Empty. Held open while the app runs so a second copy does not start | No |
+
+The web view also keeps a cache folder
+(`%LOCALAPPDATA%\io.github.heuristichiker.lanbridge` on Windows). It holds no
+keys.
+
+Someone who copies `identity.key` can impersonate this device to the devices
+it is paired with. If you think that has happened: choose **Unpair** on the
+other machine, delete `identity.key` here, and pair again.
+
+## 8. Process and privileges
+
+- One ordinary user process. It never asks for administrator rights and
+  installs no service, driver, login item, scheduled task or autostart
+  entry. On Windows there is no installer, so nothing is written to the
+  registry.
+- On Windows, the WebView2 runtime starts helper processes to draw the
+  window. They are children of the app and exit with it. This has been
+  checked: after closing the window, no lanbridge or helper process is left
+  and both ports are closed.
+- When input sharing lands, the keyboard and mouse hooks will live inside
+  this process. Windows removes such hooks when the process ends, however it
+  ends.
+- The release build aborts on any internal error rather than trying to
+  continue in an unknown state.
+
+## 9. The window
+
+The interface is plain HTML, CSS and JavaScript shown in the system web view
+(WebView2 on Windows, WKWebView on macOS).
+
+- All of it is embedded in the executable. Nothing is loaded from the
+  network, including fonts.
+- The content security policy allows scripts, styles and fonts from the app
+  itself only: no inline scripts, no `eval`, no remote origins.
+- The page can call ten commands in the app (read state, start or cancel
+  pairing, pair, connect, unpair, set role, and three for the macOS
+  permission screen) and subscribe to the state updates the app pushes.
+  Everything else in Tauri's built-in API is switched off, and the page has
+  no file, shell or general network access.
+- Device names come from other machines. They are stripped of control
+  characters on arrival, escaped when handed to the page, and placed on the
+  page as text, never as HTML.
+- On Windows, WebView2 is a Microsoft component with its own behaviour (for
+  example it may contact Microsoft services). lanbridge does not control
+  that.
+
+## 10. Dependencies and supply chain
+
+A dependency that turns malicious would run with everything lanbridge can
+do, so the aim is to have as few as possible.
+
+**Core** (networking, pairing, sessions, discovery, settings): three direct
+dependencies, all cryptography.
+
+| Crate | Used for |
+|---|---|
+| `snow` | The Noise handshakes and transport encryption |
+| `spake2` | The pairing key exchange |
+| `getrandom` | The operating system's random source |
+
+Together they bring in 35 crates, all of them cryptographic primitives from
+the RustCrypto and dalek projects or small helpers those need. Sockets,
+threads, discovery, the settings file and JSON output are written against
+the Rust standard library. Operating-system calls are declared by hand
+rather than through binding crates.
+
+**Window:** Tauri, which draws the window and connects it to the core. It
+brings about 210 further crates on Windows. This is the large remaining
+piece and is planned to be replaced with a small hand-written web view host
+once milestone 1 works.
+
+**JavaScript:** none. There is no npm, no bundler and no JavaScript library;
+the UI is three files in [`app/ui`](app/ui). The two fonts are files in the
+repository under the SIL Open Font License.
+
+**How versions are controlled**
+
+- `Cargo.lock` is committed and pins every crate to an exact version and
+  checksum. CI builds with `--locked` and fails rather than use anything
+  else. A hijacked new release of a dependency cannot reach a build unless
+  someone deliberately updates the lock file.
+- GitHub Actions used by the workflows are pinned to exact commits, not
+  tags.
+- The job that publishes a release is separate from the job that compiles,
+  so the token that can write to the repository never runs alongside build
+  scripts. Pull requests from forks get a read-only token and publish
+  nothing.
+
+**What this does not give you:** pinned is not audited. Nobody has read all
+of this third-party code for lanbridge's sake.
+
+## 11. Builds and distribution
+
+- The downloads in the rolling "latest" release are built by GitHub Actions
+  from the `main` branch. The app shows the commit it was built from at the
+  bottom of the window.
+- They are **not signed** with a Windows code-signing certificate or an
+  Apple Developer ID, which is why SmartScreen and Gatekeeper warn on first
+  launch. The warning cannot tell you whether the file is the one this
+  repository built. The macOS build is ad-hoc signed only so that it can run
+  on Apple silicon.
+- Builds are not reproducible bit for bit, so a download cannot be checked
+  against a local build by comparing hashes.
+- If you would rather not trust the hosted build, build it yourself; the
+  README has the two commands.
+- On macOS, the Accessibility and Input Monitoring grants are tied to the
+  app's signature. Because an unsigned build's signature changes every time,
+  macOS may ask again after each update.
+
+## 12. Known limits
+
+- **Timing is visible.** Encryption hides what is typed, not when. Someone
+  watching the network can see the rhythm of activity.
+- **A paired device is fully trusted.** There is no per-device permission
+  such as "clipboard only".
+- **Anti-cheat.** Do not run lanbridge while a game protected by Riot
+  Vanguard or similar is running. Injected input is what anti-cheat looks
+  for. Quitting lanbridge is enough to be clean.
+- **Login screen, UAC, elevated windows.** As a normal user process it
+  cannot control the Windows login screen or UAC prompts, and can control
+  administrator windows only if lanbridge itself runs as administrator.
+- **No protection for the key at rest,** as described in section 7.
+- **No audit.** The protocol uses standard, well-studied building blocks,
+  but how they are put together here has only been reviewed by its author
+  and tested by the suite in this repository.
+
+## 13. Reporting a problem
+
+Open an issue on this repository. If the details should not be public yet,
+say so in the issue and leave them out, and a private way to share them will
+be arranged.

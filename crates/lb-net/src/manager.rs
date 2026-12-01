@@ -1,31 +1,30 @@
 //! The running network service: listens, discovers, pairs and keeps paired
 //! devices connected.
 //!
-//! All state sits behind one mutex that is never held across an `await`.
-//! Every change ends with [`Inner::publish`], which pushes a fresh
-//! [`Snapshot`] to the UI if anything visible changed.
+//! Plain threads and blocking sockets: one thread accepts connections, one
+//! runs the periodic work, and each connection gets a pair (one reading, one
+//! driving the session). All state sits behind one mutex that is never held
+//! while a socket is used. Every change ends with [`Inner::publish`], which
+//! pushes a fresh [`Snapshot`] to the UI if anything visible changed.
 
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::io::Read;
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lb_proto::{ConnKind, Hello, Message, Os, RoleClaim, MAGIC, PROTOCOL_VERSION};
-use serde::Serialize;
-use tokio::io::AsyncReadExt;
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch};
-use tokio::task::JoinHandle;
-use tokio::time::timeout;
 
 use crate::config::{Config, PeerConfig};
 use crate::discovery::{self, Discovery};
 use crate::identity::{fingerprint, Identity};
 use crate::pairing::{self, Paired};
-use crate::session::{self, Established};
-use crate::{key_from_hex, to_hex, NetError};
+use crate::session::{self, Handshake};
+use crate::{clean_name, key_from_hex, to_hex, NetError};
 
 /// How long a pairing code stays valid.
 const PAIRING_WINDOW: Duration = Duration::from_secs(120);
@@ -34,24 +33,34 @@ const PAIRING_WINDOW: Duration = Duration::from_secs(120);
 const PAIRING_ATTEMPTS: u32 = 5;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const PING_EVERY: Duration = Duration::from_millis(500);
 /// Silence after which a peer is treated as gone.
 const PEER_TIMEOUT: Duration = Duration::from_millis(1500);
-/// How often unconnected paired peers are retried.
-const TICK: Duration = Duration::from_secs(2);
+/// The periodic thread wakes this often.
+const TICK: Duration = Duration::from_secs(1);
+/// Unconnected paired peers are retried every this many ticks.
+const DIAL_EVERY: u64 = 2;
+/// The discovery announcement goes out every this many ticks, after a few
+/// quick ones at startup.
+const ANNOUNCE_EVERY: u64 = 5;
+/// A discovered device not heard from for this long is dropped from the list.
+const FOUND_EXPIRES: Duration = Duration::from_secs(16);
 
 pub struct Options {
     /// Settings folder; see [`crate::default_dir`].
     pub dir: PathBuf,
     /// Build identifier shown in both UIs.
     pub build: String,
-    /// Advertise and browse with mDNS. Tests turn this off.
+    /// Announce this device and listen for others. Tests turn this off.
     pub discovery: bool,
+    /// Called when a second launch on this machine asks the running app to
+    /// come to the front.
+    pub on_activate: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 /// Everything the UI shows, republished whenever any of it changes.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
     pub device_name: String,
     /// This device's key fingerprint, for comparing by eye.
@@ -59,9 +68,9 @@ pub struct Snapshot {
     pub os: String,
     pub build: String,
     pub port: u16,
-    /// This machine's LAN addresses, for manual entry on the other one.
-    pub addresses: Vec<String>,
-    /// Set when discovery could not start; manual entry still works.
+    /// This machine's LAN address, for manual entry on the other one.
+    pub address: Option<String>,
+    /// Set when this device cannot hear discovery broadcasts.
     pub discovery_error: Option<String>,
     pub pairing: Option<PairingView>,
     /// Something the user should know about the last pairing attempt.
@@ -69,16 +78,14 @@ pub struct Snapshot {
     pub peers: Vec<PeerView>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PairingView {
     pub code: String,
     /// Unix time in milliseconds.
     pub expires_at_ms: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PeerView {
     /// The peer's public key in hex.
     pub id: String,
@@ -109,11 +116,20 @@ struct Inner {
     name: String,
     build: String,
     port: u16,
+    on_activate: Option<Box<dyn Fn() + Send + Sync>>,
     state: Mutex<State>,
-    snapshot: watch::Sender<Snapshot>,
+    published: Mutex<Published>,
     discovery: Mutex<Option<Discovery>>,
     next_conn: AtomicU64,
-    tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Dropping the sender stops the periodic thread.
+    stop_tick: Mutex<Option<mpsc::Sender<()>>>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+/// Lock order: `published` before `state`, never the reverse.
+struct Published {
+    last: Snapshot,
+    subscribers: Vec<mpsc::Sender<Snapshot>>,
 }
 
 #[derive(Default)]
@@ -121,13 +137,11 @@ struct State {
     config: Config,
     pairing: Option<PairingWindow>,
     pairing_notice: Option<String>,
-    found: HashMap<String, discovery::Found>,
+    found: HashMap<String, Found>,
     conns: HashMap<String, Conn>,
     dialing: HashSet<String>,
     errors: HashMap<String, String>,
-    addresses: Vec<String>,
-    /// This machine's IPv4 networks as (address, netmask).
-    nets: Vec<(Ipv4Addr, Ipv4Addr)>,
+    address: Option<String>,
     discovery_error: Option<String>,
     /// Set once shutdown starts, so nothing new connects while quitting.
     closing: bool,
@@ -140,32 +154,45 @@ struct PairingWindow {
     failures: u32,
 }
 
+struct Found {
+    name: String,
+    os: Os,
+    addr: SocketAddr,
+    last_seen: Instant,
+}
+
 struct Conn {
     conn_id: u64,
-    /// Dropping this ends the session task.
-    tx: mpsc::UnboundedSender<Message>,
+    tx: mpsc::Sender<SessionEvent>,
     we_initiated: bool,
     addr: SocketAddr,
     latency_ms: Option<u32>,
 }
 
+/// What a session's thread waits on.
+enum SessionEvent {
+    Send(Message),
+    Received(Result<Message, NetError>),
+    /// This connection was replaced by another to the same peer.
+    Close,
+}
+
 impl Net {
-    /// Loads (or creates) this device's identity and settings, starts
-    /// listening and discovering. Must be called inside a Tokio runtime.
-    pub async fn start(opts: Options) -> Result<Net, NetError> {
+    /// Loads (or creates) this device's identity and settings, then starts
+    /// listening and discovering.
+    pub fn start(opts: Options) -> Result<Net, NetError> {
         let identity = Identity::load_or_create(&opts.dir)?;
         let mut config = Config::load(&opts.dir)?;
-        config.peers.retain(|p| key_from_hex(&p.public_key).is_some());
 
         // Reuse the saved port so manually entered addresses keep working.
         // On first run, or if something else has taken it, let the OS pick.
         let listener = match config.port {
             0 => None,
-            port => TcpListener::bind(("0.0.0.0", port)).await.ok(),
+            port => TcpListener::bind(("0.0.0.0", port)).ok(),
         };
         let listener = match listener {
             Some(l) => l,
-            None => TcpListener::bind(("0.0.0.0", 0)).await?,
+            None => TcpListener::bind(("0.0.0.0", 0))?,
         };
         let port = listener.local_addr()?.port();
         if config.port != port {
@@ -175,20 +202,19 @@ impl Net {
 
         let my_id = to_hex(identity.public());
         let name = device_name();
-        let (addresses, nets) = local_network();
-        let state = State { config, addresses, nets, ..State::default() };
-        let (snapshot, _) = watch::channel(Snapshot {
+        let first = Snapshot {
             device_name: name.clone(),
             fingerprint: fingerprint(identity.public()),
             os: Os::current().as_str().into(),
             build: opts.build.clone(),
             port,
-            addresses: Vec::new(),
+            address: None,
             discovery_error: None,
             pairing: None,
             pairing_notice: None,
             peers: Vec::new(),
-        });
+        };
+        let (stop_tick, tick_stopped) = mpsc::channel();
         let inner = Arc::new(Inner {
             dir: opts.dir,
             identity,
@@ -196,39 +222,65 @@ impl Net {
             name,
             build: opts.build,
             port,
-            state: Mutex::new(state),
-            snapshot,
+            on_activate: opts.on_activate,
+            state: Mutex::new(State { config, address: local_address(), ..State::default() }),
+            published: Mutex::new(Published { last: first, subscribers: Vec::new() }),
             discovery: Mutex::new(None),
             next_conn: AtomicU64::new(1),
-            tasks: Mutex::new(Vec::new()),
+            stop_tick: Mutex::new(Some(stop_tick)),
+            threads: Mutex::new(Vec::new()),
         });
 
         if opts.discovery {
             let weak = Arc::downgrade(&inner);
-            let started = Discovery::start(&inner.my_id, &inner.name, port, move |event| {
+            let (discovery, problem) = Discovery::start(*inner.identity.public(), &inner.name, port, move |event| {
                 if let Some(inner) = weak.upgrade() {
                     inner.on_discovery(event);
                 }
             });
-            match started {
-                Ok(d) => *inner.discovery.lock().unwrap() = Some(d),
-                Err(e) => inner.lock().discovery_error = Some(e.to_string()),
+            if let Some(e) = problem {
+                inner.lock().discovery_error = Some(format!(
+                    "This device cannot hear other devices announce themselves ({}). They can still find it.",
+                    if e.kind() == std::io::ErrorKind::AddrInUse {
+                        format!("another program is using UDP port {}", lb_proto::DISCOVERY_PORT)
+                    } else {
+                        e.to_string()
+                    }
+                ));
             }
+            *inner.discovery.lock().unwrap() = Some(discovery);
         }
 
-        let accept = tokio::spawn(accept_loop(inner.clone(), listener));
-        let tick = tokio::spawn(tick_loop(inner.clone()));
-        inner.tasks.lock().unwrap().extend([accept, tick]);
+        let accept = spawn("lanbridge-accept", {
+            let inner = inner.clone();
+            move || inner.accept_loop(listener)
+        });
+        let tick = spawn("lanbridge-tick", {
+            let inner = inner.clone();
+            move || {
+                let mut count = 0u64;
+                inner.tick(count);
+                while let Err(RecvTimeoutError::Timeout) = tick_stopped.recv_timeout(TICK) {
+                    count += 1;
+                    inner.tick(count);
+                }
+            }
+        });
+        inner.threads.lock().unwrap().extend([accept, tick]);
         inner.publish();
         Ok(Net { inner })
     }
 
-    pub fn subscribe(&self) -> watch::Receiver<Snapshot> {
-        self.inner.snapshot.subscribe()
+    /// The current state.
+    pub fn snapshot(&self) -> Snapshot {
+        self.inner.published.lock().unwrap().last.clone()
     }
 
-    pub fn snapshot(&self) -> Snapshot {
-        self.inner.snapshot.borrow().clone()
+    /// A channel that receives every new state from now on.
+    pub fn subscribe(&self) -> mpsc::Receiver<Snapshot> {
+        let (tx, rx) = mpsc::channel();
+        self.inner.published.lock().unwrap().subscribers.push(tx);
+        rx
     }
 
     /// Opens pairing and shows a fresh code. Until it is cancelled, used or
@@ -252,8 +304,8 @@ impl Net {
     }
 
     /// Pairs with the device showing `code`. `target` is either the id of a
-    /// discovered device or an `address:port`.
-    pub async fn pair_with(&self, target: &str, code: &str) -> Result<(), NetError> {
+    /// discovered device or an `address:port`. Blocks until done.
+    pub fn pair_with(&self, target: &str, code: &str) -> Result<(), NetError> {
         let code: String = code.chars().filter(char::is_ascii_digit).collect();
         if code.len() != 6 {
             return Err(NetError::Input("The code is six digits.".into()));
@@ -261,24 +313,22 @@ impl Net {
         let inner = &self.inner;
         let hello = inner.hello(RoleClaim { counter: 0, sender_controls: false });
         let mut last = NetError::Timeout;
-        for addr in inner.resolve(target).await? {
-            let mut stream = match timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
-                Ok(Ok(stream)) => stream,
-                Ok(Err(e)) => {
+        for addr in inner.resolve(target)? {
+            let mut stream = match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+                Ok(stream) => stream,
+                Err(e) => {
                     last = e.into();
                     continue;
                 }
-                Err(_) => continue,
             };
-            let _ = stream.set_nodelay(true);
+            prepare(&stream, HANDSHAKE_TIMEOUT);
             // Having reached the device, its answer is final: trying another
             // address with the same code would only burn a second attempt.
-            let paired = timeout(HANDSHAKE_TIMEOUT, pairing::initiate(&mut stream, &code, &inner.identity, &hello))
-                .await
-                .map_err(|_| NetError::Timeout)??;
+            let paired = pairing::initiate(&mut stream, &code, &inner.identity, &hello)?;
             inner.store_peer(&paired, Some(addr))?;
             inner.publish();
-            tokio::spawn(inner.clone().dial(to_hex(&paired.peer_key)));
+            let (inner, id) = (inner.clone(), to_hex(&paired.peer_key));
+            spawn("lanbridge-dial", move || inner.dial(id));
             return Ok(());
         }
         Err(last)
@@ -289,7 +339,7 @@ impl Net {
         {
             let mut st = self.inner.lock();
             if let Some(conn) = st.conns.remove(id) {
-                let _ = conn.tx.send(Message::Bye);
+                let _ = conn.tx.send(SessionEvent::Send(Message::Bye));
             }
             st.config.peers.retain(|p| p.public_key != id);
             st.errors.remove(id);
@@ -299,10 +349,10 @@ impl Net {
     }
 
     /// Connects to an already paired device at an address the user typed,
-    /// for when discovery does not find it.
-    pub async fn connect_to(&self, target: &str) -> Result<(), NetError> {
+    /// for when discovery does not find it. Blocks until done.
+    pub fn connect_to(&self, target: &str) -> Result<(), NetError> {
         let inner = &self.inner;
-        let addrs = inner.resolve(target).await?;
+        let addrs = inner.resolve(target)?;
         let waiting: Vec<(String, Hello)> = {
             let st = inner.lock();
             st.config
@@ -319,10 +369,10 @@ impl Net {
         for addr in addrs {
             for (id, hello) in &waiting {
                 let key = key_from_hex(id).expect("stored ids are valid keys");
-                match inner.open_session(addr, &key, hello).await {
-                    Ok(est) => {
+                match inner.open_session(addr, &key, hello) {
+                    Ok((stream, handshake)) => {
                         let inner = inner.clone();
-                        tokio::spawn(async move { inner.run_session(est, addr, true).await });
+                        spawn("lanbridge-session", move || inner.run_session(stream, handshake, addr, true));
                         return Ok(());
                     }
                     Err(e) => last = e,
@@ -344,38 +394,142 @@ impl Net {
             peer.role_counter += 1;
             let claim = RoleClaim { counter: peer.role_counter, sender_controls: local_controls };
             if let Some(conn) = st.conns.get(id) {
-                let _ = conn.tx.send(Message::Role(claim));
+                let _ = conn.tx.send(SessionEvent::Send(Message::Role(claim)));
             }
             self.inner.save(&st);
         }
         self.inner.publish();
     }
 
-    /// Says goodbye to connected peers, withdraws the LAN advertisement and
-    /// stops every background task.
-    pub async fn shutdown(&self) {
-        // Stop accepting and dialling first, so a peer that notices the
-        // goodbye cannot reconnect in the moment before the process exits.
-        for task in self.inner.tasks.lock().unwrap().drain(..) {
-            task.abort();
-        }
+    /// Stops accepting and dialling, says goodbye to connected peers and
+    /// tells the LAN this device is leaving. Safe to call more than once.
+    pub fn shutdown(&self) {
+        let inner = &self.inner;
         let had_peers = {
-            let mut st = self.inner.lock();
+            let mut st = inner.lock();
+            if st.closing {
+                return;
+            }
+            // From here nothing new connects, so a peer that notices the
+            // goodbye cannot reconnect in the moment before the process exits.
             st.closing = true;
             let had_peers = !st.conns.is_empty();
             for (_, conn) in st.conns.drain() {
-                let _ = conn.tx.send(Message::Bye);
+                let _ = conn.tx.send(SessionEvent::Send(Message::Bye));
             }
             had_peers
         };
-        if had_peers {
-            // Let the session tasks write the goodbye before they are dropped.
-            tokio::time::sleep(Duration::from_millis(150)).await;
+        inner.stop_tick.lock().unwrap().take();
+        // The accept thread is blocked waiting for a connection; give it one.
+        let _ = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], inner.port)), CONNECT_TIMEOUT);
+        for thread in inner.threads.lock().unwrap().drain(..) {
+            let _ = thread.join();
         }
-        if let Some(discovery) = self.inner.discovery.lock().unwrap().take() {
-            let _ = tokio::task::spawn_blocking(move || discovery.stop()).await;
+        if had_peers {
+            // Let the session threads write the goodbye before the process ends.
+            thread::sleep(Duration::from_millis(150));
+        }
+        if let Some(discovery) = inner.discovery.lock().unwrap().take() {
+            discovery.stop();
         }
     }
+}
+
+impl Snapshot {
+    /// The snapshot as JSON with camelCase keys, the form the UI consumes.
+    pub fn to_json(&self) -> String {
+        let mut o = String::with_capacity(512);
+        o.push('{');
+        json_str(&mut o, "deviceName", &self.device_name);
+        json_str(&mut o, "fingerprint", &self.fingerprint);
+        json_str(&mut o, "os", &self.os);
+        json_str(&mut o, "build", &self.build);
+        json_raw(&mut o, "port", &self.port.to_string());
+        json_opt(&mut o, "address", self.address.as_deref());
+        json_opt(&mut o, "discoveryError", self.discovery_error.as_deref());
+        match &self.pairing {
+            Some(p) => {
+                let mut inner = String::from("{");
+                json_str(&mut inner, "code", &p.code);
+                json_raw(&mut inner, "expiresAtMs", &p.expires_at_ms.to_string());
+                close(&mut inner, '}');
+                json_raw(&mut o, "pairing", &inner);
+            }
+            None => json_raw(&mut o, "pairing", "null"),
+        }
+        json_opt(&mut o, "pairingNotice", self.pairing_notice.as_deref());
+        let mut peers = String::from("[");
+        for p in &self.peers {
+            peers.push('{');
+            json_str(&mut peers, "id", &p.id);
+            json_str(&mut peers, "fingerprint", &p.fingerprint);
+            json_str(&mut peers, "name", &p.name);
+            json_str(&mut peers, "os", &p.os);
+            json_raw(&mut peers, "paired", if p.paired { "true" } else { "false" });
+            json_str(&mut peers, "status", p.status);
+            json_opt(&mut peers, "address", p.address.as_deref());
+            json_raw(&mut peers, "latencyMs", &p.latency_ms.map_or("null".into(), |ms| ms.to_string()));
+            json_raw(&mut peers, "localControls", if p.local_controls { "true" } else { "false" });
+            json_opt(&mut peers, "error", p.error.as_deref());
+            close(&mut peers, '}');
+            peers.push(',');
+        }
+        close(&mut peers, ']');
+        json_raw(&mut o, "peers", &peers);
+        close(&mut o, '}');
+        o
+    }
+}
+
+/// Writes `"key":value,` where `value` is already JSON.
+fn json_raw(out: &mut String, key: &str, value: &str) {
+    out.push('"');
+    out.push_str(key);
+    out.push_str("\":");
+    out.push_str(value);
+    out.push(',');
+}
+
+fn json_str(out: &mut String, key: &str, value: &str) {
+    json_raw(out, key, &json_quote(value));
+}
+
+fn json_opt(out: &mut String, key: &str, value: Option<&str>) {
+    match value {
+        Some(v) => json_str(out, key, v),
+        None => json_raw(out, key, "null"),
+    }
+}
+
+/// Replaces the trailing comma, if any, with the closing bracket.
+fn close(out: &mut String, bracket: char) {
+    if out.ends_with(',') {
+        out.pop();
+    }
+    out.push(bracket);
+}
+
+/// A JSON string literal. Device names come from other machines, so every
+/// character that could end the string or the script around it is escaped.
+fn json_quote(s: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c == '<' || c == '>' || c == '&' || c == '\u{2028}' || c == '\u{2029}' => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 impl PairingWindow {
@@ -396,9 +550,9 @@ impl Inner {
     }
 
     fn save(&self, st: &State) {
-        if let Err(e) = st.config.save(&self.dir) {
-            log::error!("could not save settings: {e}");
-        }
+        // Losing a settings write costs at most a re-pairing; it must not
+        // take the session down with it.
+        let _ = st.config.save(&self.dir);
     }
 
     fn hello(&self, role: RoleClaim) -> Hello {
@@ -415,16 +569,15 @@ impl Inner {
         self.hello(RoleClaim { counter: peer.role_counter, sender_controls: peer.local_controls })
     }
 
+    /// Never call this while holding the state lock.
     fn publish(&self) {
+        let mut published = self.published.lock().unwrap();
         let next = self.build_snapshot(&self.lock());
-        self.snapshot.send_if_modified(|current| {
-            if *current == next {
-                false
-            } else {
-                *current = next;
-                true
-            }
-        });
+        if published.last == next {
+            return;
+        }
+        published.last = next.clone();
+        published.subscribers.retain(|tx| tx.send(next.clone()).is_ok());
     }
 
     fn build_snapshot(&self, st: &State) -> Snapshot {
@@ -443,7 +596,7 @@ impl Inner {
                 };
                 let address = conn
                     .map(|c| c.addr.ip().to_string())
-                    .or_else(|| st.found.get(&p.public_key).map(|f| f.addrs[0].to_string()))
+                    .or_else(|| st.found.get(&p.public_key).map(|f| f.addr.to_string()))
                     .or_else(|| p.last_addr.clone());
                 PeerView {
                     id: p.public_key.clone(),
@@ -462,16 +615,16 @@ impl Inner {
 
         let mut available: Vec<PeerView> = st
             .found
-            .values()
-            .filter(|f| st.config.peer(&f.id).is_none())
-            .map(|f| PeerView {
-                id: f.id.clone(),
-                fingerprint: fingerprint_of(&f.id),
+            .iter()
+            .filter(|(id, _)| st.config.peer(id).is_none())
+            .map(|(id, f)| PeerView {
+                id: id.clone(),
+                fingerprint: fingerprint_of(id),
                 name: f.name.clone(),
                 os: f.os.as_str().into(),
                 paired: false,
                 status: "available",
-                address: Some(f.addrs[0].to_string()),
+                address: Some(f.addr.to_string()),
                 latency_ms: None,
                 local_controls: false,
                 error: None,
@@ -486,7 +639,7 @@ impl Inner {
             os: Os::current().as_str().into(),
             build: self.build.clone(),
             port: self.port,
-            addresses: st.addresses.clone(),
+            address: st.address.clone(),
             discovery_error: st.discovery_error.clone(),
             pairing: st.pairing.as_ref().map(|p| PairingView { code: p.code.clone(), expires_at_ms: p.expires_at_ms }),
             pairing_notice: st.pairing_notice.clone(),
@@ -495,13 +648,14 @@ impl Inner {
     }
 
     /// Turns what the user picked or typed into addresses to try.
-    async fn resolve(&self, target: &str) -> Result<Vec<SocketAddr>, NetError> {
+    fn resolve(&self, target: &str) -> Result<Vec<SocketAddr>, NetError> {
         let target = target.trim();
         if let Some(found) = self.lock().found.get(target) {
-            return Ok(found.addrs.clone());
+            return Ok(vec![found.addr]);
         }
-        let bad = || NetError::Input("Enter the address and port shown on the other device, like 192.168.1.20:51234.".into());
-        let addrs: Vec<SocketAddr> = tokio::net::lookup_host(target).await.map_err(|_| bad())?.filter(SocketAddr::is_ipv4).collect();
+        let bad =
+            || NetError::Input("Enter the address and port shown on the other device, like 192.168.1.20:51234.".into());
+        let addrs: Vec<SocketAddr> = target.to_socket_addrs().map_err(|_| bad())?.filter(SocketAddr::is_ipv4).collect();
         if addrs.is_empty() {
             return Err(bad());
         }
@@ -517,7 +671,7 @@ impl Inner {
         st.config.peers.retain(|p| p.public_key != id);
         st.config.peers.push(PeerConfig {
             public_key: id.clone(),
-            name: paired.hello.name.clone(),
+            name: clean_name(&paired.hello.name),
             os: paired.hello.os.as_str().into(),
             last_addr: last_addr.map(|a| a.to_string()),
             // Both sides apply the same rule, so they start out agreeing.
@@ -531,56 +685,71 @@ impl Inner {
 
     fn on_discovery(self: &Arc<Self>, event: discovery::Event) {
         match event {
-            discovery::Event::Found(mut found) => {
-                let paired = {
+            discovery::Event::Found { id, name, os, addr } => {
+                let id = to_hex(&id);
+                let dial = {
                     let mut st = self.lock();
-                    order_candidates(&mut found.addrs, &st.nets);
-                    let paired = st.config.peer(&found.id).is_some();
-                    st.found.insert(found.id.clone(), found.clone());
-                    paired
+                    st.found.insert(id.clone(), Found { name, os, addr, last_seen: Instant::now() });
+                    st.config.peer(&id).is_some() && !st.conns.contains_key(&id) && !st.dialing.contains(&id)
                 };
-                if paired {
-                    tokio::spawn(self.clone().dial(found.id));
+                if dial {
+                    let inner = self.clone();
+                    spawn("lanbridge-dial", move || inner.dial(id));
                 }
             }
-            discovery::Event::Lost(fullname) => {
-                self.lock().found.retain(|_, f| f.fullname != fullname);
+            discovery::Event::Lost { id } => {
+                self.lock().found.remove(&to_hex(&id));
             }
         }
         self.publish();
     }
 
-    fn tick(self: &Arc<Self>) {
+    fn tick(self: &Arc<Self>, count: u64) {
         let to_dial: Vec<String> = {
             let mut st = self.lock();
-            if st.pairing.as_ref().is_some_and(|p| Instant::now() >= p.expires) {
+            if st.closing {
+                return;
+            }
+            let now = Instant::now();
+            if st.pairing.as_ref().is_some_and(|p| now >= p.expires) {
                 st.pairing = None;
             }
-            (st.addresses, st.nets) = local_network();
-            st.config
-                .peers
-                .iter()
-                .map(|p| &p.public_key)
-                .filter(|id| !st.conns.contains_key(*id) && !st.dialing.contains(*id))
-                .cloned()
-                .collect()
+            st.found.retain(|_, f| now.duration_since(f.last_seen) < FOUND_EXPIRES);
+            st.address = local_address();
+            if count % DIAL_EVERY == 0 {
+                st.config
+                    .peers
+                    .iter()
+                    .map(|p| &p.public_key)
+                    .filter(|id| !st.conns.contains_key(*id) && !st.dialing.contains(*id))
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            }
         };
         for id in to_dial {
-            tokio::spawn(self.clone().dial(id));
+            let inner = self.clone();
+            spawn("lanbridge-dial", move || inner.dial(id));
+        }
+        if count < 3 || count % ANNOUNCE_EVERY == 0 {
+            if let Some(discovery) = self.discovery.lock().unwrap().as_ref() {
+                discovery.announce();
+            }
         }
         self.publish();
     }
 
     /// Tries every known address of a paired peer and, on success, runs the
     /// session until it ends.
-    async fn dial(self: Arc<Self>, peer_id: String) {
+    fn dial(self: Arc<Self>, peer_id: String) {
         let (key, addrs, hello) = {
             let mut st = self.lock();
             let Some(peer) = st.config.peer(&peer_id) else { return };
             if st.closing || st.conns.contains_key(&peer_id) {
                 return;
             }
-            let mut addrs: Vec<SocketAddr> = st.found.get(&peer_id).map(|f| f.addrs.clone()).unwrap_or_default();
+            let mut addrs: Vec<SocketAddr> = st.found.get(&peer_id).map(|f| f.addr).into_iter().collect();
             if let Some(last) = peer.last_addr.as_deref().and_then(|a| a.parse().ok()) {
                 if !addrs.contains(&last) {
                     addrs.push(last);
@@ -597,10 +766,10 @@ impl Inner {
 
         let mut refusal = None;
         for addr in addrs {
-            match self.open_session(addr, &key, &hello).await {
-                Ok(est) => {
+            match self.open_session(addr, &key, &hello) {
+                Ok((stream, handshake)) => {
                     // Clears `dialing` when it registers the connection.
-                    self.run_session(est, addr, true).await;
+                    self.run_session(stream, handshake, addr, true);
                     return;
                 }
                 // Unreachable just means the app is closed over there.
@@ -619,80 +788,110 @@ impl Inner {
         self.publish();
     }
 
-    async fn open_session(&self, addr: SocketAddr, key: &[u8; 32], hello: &Hello) -> Result<Established<TcpStream>, NetError> {
-        let stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await.map_err(|_| NetError::Timeout)??;
-        let _ = stream.set_nodelay(true);
-        timeout(HANDSHAKE_TIMEOUT, session::connect(stream, &self.identity, key, hello))
-            .await
-            .map_err(|_| NetError::Timeout)?
+    fn open_session(&self, addr: SocketAddr, key: &[u8; 32], hello: &Hello) -> Result<(TcpStream, Handshake), NetError> {
+        let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
+        prepare(&stream, HANDSHAKE_TIMEOUT);
+        let handshake = session::connect(&mut stream, &self.identity, key, hello)?;
+        Ok((stream, handshake))
     }
 
-    async fn incoming(self: Arc<Self>, mut stream: TcpStream, addr: SocketAddr) {
-        let _ = stream.set_nodelay(true);
-        let mut preamble = [0u8; 5];
-        if !matches!(timeout(HANDSHAKE_TIMEOUT, stream.read_exact(&mut preamble)).await, Ok(Ok(_))) {
+    fn accept_loop(self: Arc<Self>, listener: TcpListener) {
+        for stream in listener.incoming() {
+            if self.lock().closing {
+                return;
+            }
+            match stream {
+                Ok(stream) => {
+                    let inner = self.clone();
+                    spawn("lanbridge-incoming", move || inner.incoming(stream));
+                }
+                Err(_) => thread::sleep(Duration::from_millis(200)),
+            }
+        }
+    }
+
+    fn incoming(self: Arc<Self>, mut stream: TcpStream) {
+        let Ok(addr) = stream.peer_addr() else { return };
+        // Whatever the router or firewall lets through, only the local
+        // network is ever answered.
+        if !crate::is_local_network(addr.ip()) {
             return;
         }
-        if preamble[..4] != MAGIC {
+        prepare(&stream, HANDSHAKE_TIMEOUT);
+        let mut preamble = [0u8; 5];
+        if stream.read_exact(&mut preamble).is_err() || preamble[..4] != MAGIC {
             return;
         }
         match ConnKind::from_byte(preamble[4]) {
-            Some(ConnKind::Pair) => self.incoming_pair(stream).await,
+            Some(ConnKind::Pair) => self.incoming_pair(stream),
             Some(ConnKind::Session) => {
-                let accepted = timeout(
-                    HANDSHAKE_TIMEOUT,
-                    session::accept(stream, &self.identity, |key| {
-                        let st = self.lock();
-                        st.config.peer(&to_hex(key)).map(|p| self.hello_for(p))
-                    }),
-                )
-                .await;
-                if let Ok(Ok(est)) = accepted {
-                    self.run_session(est, addr, false).await;
+                let accepted = session::accept(&mut stream, &self.identity, |key| {
+                    let st = self.lock();
+                    st.config.peer(&to_hex(key)).map(|p| self.hello_for(p))
+                });
+                if let Ok(handshake) = accepted {
+                    self.run_session(stream, handshake, addr, false);
+                }
+            }
+            // Any local program can ask the window to show itself; from
+            // another machine the request is ignored.
+            Some(ConnKind::Activate) => {
+                if let (true, Some(activate)) = (addr.ip().is_loopback(), &self.on_activate) {
+                    activate();
                 }
             }
             None => {}
         }
     }
 
-    async fn incoming_pair(self: &Arc<Self>, mut stream: TcpStream) {
+    fn incoming_pair(self: &Arc<Self>, mut stream: TcpStream) {
         // Without an open pairing window the connection is dropped unanswered.
         let Some(code) = self.lock().pairing.as_ref().map(|p| p.code.clone()) else { return };
         let hello = self.hello(RoleClaim { counter: 0, sender_controls: false });
-        let result = timeout(
-            HANDSHAKE_TIMEOUT,
-            pairing::respond(&mut stream, &code, &self.identity, &hello, |paired| self.store_peer(paired, None)),
-        )
-        .await;
+        let result =
+            pairing::respond(&mut stream, &code, &self.identity, &hello, |paired| self.store_peer(paired, None));
 
         let mut st = self.lock();
         match result {
-            Ok(Ok(_)) => {
+            Ok(_) => {
                 st.pairing = None;
                 st.pairing_notice = None;
             }
             // Only a guess at the code currently on screen counts against it.
-            Ok(Err(NetError::PairingRejected)) if st.pairing.as_ref().is_some_and(|p| p.code == code) => {
+            Err(NetError::PairingRejected) if st.pairing.as_ref().is_some_and(|p| p.code == code) => {
                 let failures = st.pairing.as_ref().map_or(0, |p| p.failures) + 1;
                 if failures >= PAIRING_ATTEMPTS {
                     st.pairing = None;
                     st.pairing_notice = Some("Pairing closed after several wrong codes.".into());
                 } else {
                     st.pairing = Some(PairingWindow::new(failures));
-                    st.pairing_notice = Some("A wrong code was entered on the other device. The code has changed.".into());
+                    st.pairing_notice =
+                        Some("A wrong code was entered on the other device. The code has changed.".into());
                 }
             }
-            _ => {}
+            Err(_) => {}
         }
         drop(st);
         self.publish();
     }
 
-    /// Runs an established session until either side ends it.
-    async fn run_session(self: &Arc<Self>, est: Established<TcpStream>, addr: SocketAddr, we_initiated: bool) {
-        let peer_id = to_hex(&est.peer_key);
+    /// Runs an established session on the calling thread until either side
+    /// ends it.
+    fn run_session(self: &Arc<Self>, stream: TcpStream, handshake: Handshake, addr: SocketAddr, we_initiated: bool) {
+        let peer_id = to_hex(&handshake.peer_key);
         let conn_id = self.next_conn.fetch_add(1, Ordering::Relaxed);
-        let (tx, mut outgoing) = mpsc::unbounded_channel();
+        let (tx, events) = mpsc::channel();
+        // A second and third handle to the same socket: one to read from on
+        // another thread, one to close it with when the session ends.
+        let (read_half, closer) = match (stream.try_clone(), stream.try_clone()) {
+            (Ok(r), Ok(c)) => (r, c),
+            _ => {
+                self.lock().dialing.remove(&peer_id);
+                return;
+            }
+        };
+        // From here a silent peer is a dead one.
+        let _ = stream.set_read_timeout(Some(PEER_TIMEOUT));
         {
             let mut st = self.lock();
             if we_initiated {
@@ -703,12 +902,12 @@ impl Inner {
             }
             // Unpaired while the handshake was in flight.
             let Some(peer) = st.config.peer_mut(&peer_id) else { return };
-            peer.name = est.hello.name.clone();
-            peer.os = est.hello.os.as_str().into();
+            peer.name = clean_name(&handshake.hello.name);
+            peer.os = handshake.hello.os.as_str().into();
             if we_initiated {
                 peer.last_addr = Some(addr.to_string());
             }
-            merge_role(peer, &self.my_id, est.hello.role);
+            merge_role(peer, &self.my_id, handshake.hello.role);
             self.save(&st);
 
             if let Some(existing) = st.conns.get(&peer_id) {
@@ -720,93 +919,86 @@ impl Inner {
                         return;
                     }
                 }
+                let _ = existing.tx.send(SessionEvent::Close);
             }
-            st.conns.insert(peer_id.clone(), Conn { conn_id, tx, we_initiated, addr, latency_ms: None });
+            st.conns.insert(peer_id.clone(), Conn { conn_id, tx: tx.clone(), we_initiated, addr, latency_ms: None });
             st.errors.remove(&peer_id);
         }
         self.publish();
 
-        let Established { mut reader, mut writer, .. } = est;
-        // Reading is not cancel safe, so it gets its own task.
-        let (in_tx, mut incoming) = mpsc::unbounded_channel();
-        let reader_task = tokio::spawn(async move {
-            loop {
-                let received = reader.recv().await;
-                let failed = received.is_err();
-                if in_tx.send(received).is_err() || failed {
-                    break;
-                }
+        let (mut reader, mut writer) = handshake.split(read_half, stream);
+        spawn("lanbridge-read", move || loop {
+            let received = reader.recv();
+            let failed = received.is_err();
+            if tx.send(SessionEvent::Received(received)).is_err() || failed {
+                break;
             }
         });
 
-        let mut ping = tokio::time::interval(PING_EVERY);
-        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut last_heard = Instant::now();
+        let mut next_ping = Instant::now();
         let mut ping_id = 0u32;
         let mut ping_sent = Instant::now();
-
         loop {
-            tokio::select! {
-                out = outgoing.recv() => {
-                    // `None`: this connection was replaced or the app is quitting.
-                    let Some(message) = out else { break };
-                    if writer.send(&message).await.is_err() || message == Message::Bye {
+            let wait = next_ping.saturating_duration_since(Instant::now());
+            match events.recv_timeout(wait) {
+                Ok(SessionEvent::Send(message)) => {
+                    if writer.send(&message).is_err() || message == Message::Bye {
                         break;
                     }
                 }
-                received = incoming.recv() => {
-                    let Some(Ok(message)) = received else { break };
-                    last_heard = Instant::now();
-                    match message {
-                        Message::Ping { id } => {
-                            if writer.send(&Message::Pong { id }).await.is_err() {
-                                break;
-                            }
+                Ok(SessionEvent::Received(Ok(message))) => match message {
+                    Message::Ping { id } => {
+                        if writer.send(&Message::Pong { id }).is_err() {
+                            break;
                         }
-                        Message::Pong { id } if id == ping_id => {
-                            let ms = ping_sent.elapsed().as_millis() as u32;
-                            let changed = {
-                                let mut st = self.lock();
-                                match st.conns.get_mut(&peer_id).filter(|c| c.conn_id == conn_id) {
-                                    Some(conn) if conn.latency_ms != Some(ms) => {
-                                        conn.latency_ms = Some(ms);
-                                        true
-                                    }
-                                    _ => false,
+                    }
+                    Message::Pong { id } if id == ping_id => {
+                        let ms = ping_sent.elapsed().as_millis() as u32;
+                        let changed = {
+                            let mut st = self.lock();
+                            match st.conns.get_mut(&peer_id).filter(|c| c.conn_id == conn_id) {
+                                Some(conn) if conn.latency_ms != Some(ms) => {
+                                    conn.latency_ms = Some(ms);
+                                    true
                                 }
-                            };
-                            if changed {
-                                self.publish();
+                                _ => false,
                             }
-                        }
-                        Message::Pong { .. } => {}
-                        Message::Role(claim) => {
-                            {
-                                let mut st = self.lock();
-                                if let Some(peer) = st.config.peer_mut(&peer_id) {
-                                    merge_role(peer, &self.my_id, claim);
-                                }
-                                self.save(&st);
-                            }
+                        };
+                        if changed {
                             self.publish();
                         }
-                        Message::Bye => break,
                     }
+                    Message::Pong { .. } => {}
+                    Message::Role(claim) => {
+                        {
+                            let mut st = self.lock();
+                            if let Some(peer) = st.config.peer_mut(&peer_id) {
+                                merge_role(peer, &self.my_id, claim);
+                            }
+                            self.save(&st);
+                        }
+                        self.publish();
+                    }
+                    Message::Bye => break,
+                },
+                // A read error (including the silence timeout), a
+                // replacement connection, or every sender gone.
+                Ok(SessionEvent::Received(Err(_))) | Ok(SessionEvent::Close) | Err(RecvTimeoutError::Disconnected) => {
+                    break
                 }
-                _ = ping.tick() => {
-                    if last_heard.elapsed() > PEER_TIMEOUT {
-                        break;
-                    }
+                Err(RecvTimeoutError::Timeout) => {
                     ping_id = ping_id.wrapping_add(1);
                     ping_sent = Instant::now();
-                    if writer.send(&Message::Ping { id: ping_id }).await.is_err() {
+                    next_ping = ping_sent + PING_EVERY;
+                    if writer.send(&Message::Ping { id: ping_id }).is_err() {
                         break;
                     }
                 }
             }
         }
 
-        reader_task.abort();
+        // Unblocks the reading thread.
+        let _ = closer.shutdown(Shutdown::Both);
         {
             let mut st = self.lock();
             if st.conns.get(&peer_id).is_some_and(|c| c.conn_id == conn_id) {
@@ -830,84 +1022,52 @@ fn merge_role(peer: &mut PeerConfig, my_id: &str, claim: RoleClaim) {
     }
 }
 
-async fn accept_loop(inner: Arc<Inner>, listener: TcpListener) {
-    loop {
-        match listener.accept().await {
-            Ok((stream, addr)) => {
-                tokio::spawn(inner.clone().incoming(stream, addr));
-            }
-            Err(e) => {
-                log::warn!("accept failed: {e}");
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        }
-    }
+/// Socket settings every connection gets before its handshake.
+fn prepare(stream: &TcpStream, read_timeout: Duration) {
+    // Input events are tiny and must not wait to be batched.
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(read_timeout));
+    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
 }
 
-async fn tick_loop(inner: Arc<Inner>) {
-    let mut interval = tokio::time::interval(TICK);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        interval.tick().await;
-        inner.tick();
-    }
+fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> JoinHandle<()> {
+    // A machine that cannot start a thread cannot run the app at all.
+    thread::Builder::new().name(name.into()).spawn(f).expect("thread starts")
 }
 
 fn fingerprint_of(id: &str) -> String {
     key_from_hex(id).map(|k| fingerprint(&k)).unwrap_or_default()
 }
 
+fn local_address() -> Option<String> {
+    discovery::primary_ipv4().map(|ip| ip.to_string())
+}
+
+/// The machine's name as its user knows it.
 fn device_name() -> String {
-    let host = gethostname::gethostname().to_string_lossy().into_owned();
-    let name = host.strip_suffix(".local").unwrap_or(&host).trim();
-    if name.is_empty() {
-        "Unnamed device".into()
-    } else {
-        name.into()
-    }
+    let raw = if cfg!(windows) { std::env::var("COMPUTERNAME").ok() } else { unix_hostname() };
+    let raw = raw.unwrap_or_default();
+    clean_name(raw.strip_suffix(".local").unwrap_or(&raw))
 }
 
-/// This machine's LAN addresses for display, and its IPv4 networks.
-///
-/// The address the default route uses is listed first: machines with virtual
-/// adapters (WSL, Hyper-V, VPNs) have several, and that is the one another
-/// device on the LAN can actually reach.
-fn local_network() -> (Vec<String>, Vec<(Ipv4Addr, Ipv4Addr)>) {
-    let nets: Vec<(Ipv4Addr, Ipv4Addr)> = if_addrs::get_if_addrs()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|i| match i.addr {
-            if_addrs::IfAddr::V4(v4) if !v4.ip.is_loopback() && !v4.ip.is_link_local() => Some((v4.ip, v4.netmask)),
-            _ => None,
-        })
-        .collect();
-
-    // Connecting a UDP socket sends nothing; it only asks the OS which local
-    // address it would route from.
-    let primary = UdpSocket::bind("0.0.0.0:0")
-        .and_then(|s| s.connect("192.0.2.1:9").and_then(|_| s.local_addr()))
-        .ok()
-        .map(|a| a.ip());
-
-    let mut ips: Vec<Ipv4Addr> = nets.iter().map(|(ip, _)| *ip).collect();
-    ips.sort();
-    ips.dedup();
-    ips.sort_by_key(|ip| Some(IpAddr::V4(*ip)) != primary);
-    (ips.iter().map(Ipv4Addr::to_string).collect(), nets)
+#[cfg(unix)]
+fn unix_hostname() -> Option<String> {
+    use std::ffi::{c_char, c_int, CStr};
+    extern "C" {
+        fn gethostname(name: *mut c_char, len: usize) -> c_int;
+    }
+    let mut buf = [0 as c_char; 256];
+    // SAFETY: the buffer is valid for the length given, minus one so it
+    // always ends in a zero byte even if the name was cut short.
+    let ok = unsafe { gethostname(buf.as_mut_ptr(), buf.len() - 1) } == 0;
+    // SAFETY: `buf` is zero-terminated: it started zeroed and the last byte
+    // was never written.
+    ok.then(|| unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned())
 }
 
-/// Puts the addresses most likely to be reachable first: those on a network
-/// this machine is also on. Loopback is dropped unless it is all there is
-/// (two instances on one machine).
-fn order_candidates(addrs: &mut Vec<SocketAddr>, nets: &[(Ipv4Addr, Ipv4Addr)]) {
-    if addrs.iter().any(|a| !a.ip().is_loopback()) {
-        addrs.retain(|a| !a.ip().is_loopback());
-    }
-    let on_our_network = |addr: &SocketAddr| match addr.ip() {
-        IpAddr::V4(ip) => nets.iter().any(|(ours, mask)| u32::from(ip) & u32::from(*mask) == u32::from(*ours) & u32::from(*mask)),
-        IpAddr::V6(_) => false,
-    };
-    addrs.sort_by_key(|a| !on_our_network(a));
+#[cfg(not(unix))]
+fn unix_hostname() -> Option<String> {
+    None
 }
 
 #[cfg(test)]
@@ -915,14 +1075,7 @@ mod tests {
     use super::*;
 
     fn peer(key: &str, local_controls: bool, counter: u64) -> PeerConfig {
-        PeerConfig {
-            public_key: key.into(),
-            name: String::new(),
-            os: String::new(),
-            last_addr: None,
-            local_controls,
-            role_counter: counter,
-        }
+        PeerConfig { public_key: key.into(), local_controls, role_counter: counter, ..PeerConfig::default() }
     }
 
     #[test]
@@ -956,23 +1109,57 @@ mod tests {
     }
 
     #[test]
-    fn addresses_on_a_shared_network_are_tried_first() {
-        let nets = [(Ipv4Addr::new(192, 168, 0, 15), Ipv4Addr::new(255, 255, 255, 0))];
-        let mut addrs: Vec<SocketAddr> =
-            ["127.0.0.1:9", "172.23.128.1:9", "192.168.0.40:9"].iter().map(|a| a.parse().unwrap()).collect();
-        order_candidates(&mut addrs, &nets);
-        let ordered: Vec<String> = addrs.iter().map(|a| a.ip().to_string()).collect();
-        assert_eq!(ordered, ["192.168.0.40", "172.23.128.1"]);
-
-        let mut only_loopback: Vec<SocketAddr> = vec!["127.0.0.1:9".parse().unwrap()];
-        order_candidates(&mut only_loopback, &nets);
-        assert_eq!(only_loopback.len(), 1);
-    }
-
-    #[test]
     fn agreeing_decisions_are_left_alone() {
         let mut p = peer("aa", true, 1);
         merge_role(&mut p, "bb", RoleClaim { counter: 1, sender_controls: false });
         assert!(p.local_controls);
+    }
+
+    #[test]
+    fn json_strings_cannot_break_out() {
+        assert_eq!(json_quote("plain"), "\"plain\"");
+        assert_eq!(json_quote("a\"b\\c"), "\"a\\\"b\\\\c\"");
+        assert_eq!(json_quote("</script>\n\u{1}"), "\"\\u003c/script\\u003e\\n\\u0001\"");
+    }
+
+    #[test]
+    fn a_snapshot_serialises_to_the_shape_the_ui_reads() {
+        let snapshot = Snapshot {
+            device_name: "PC \"one\"".into(),
+            fingerprint: "AAAA-BBBB-CCCC-DDDD".into(),
+            os: "windows".into(),
+            build: "dev".into(),
+            port: 51234,
+            address: Some("192.168.1.20".into()),
+            discovery_error: None,
+            pairing: Some(PairingView { code: "482913".into(), expires_at_ms: 1700000000000 }),
+            pairing_notice: None,
+            peers: vec![PeerView {
+                id: "ab".repeat(32),
+                fingerprint: "1111-2222-3333-4444".into(),
+                name: "Mac".into(),
+                os: "macos".into(),
+                paired: true,
+                status: "connected",
+                address: Some("192.168.1.42".into()),
+                latency_ms: Some(1),
+                local_controls: true,
+                error: None,
+            }],
+        };
+        let expected = format!(
+            concat!(
+                r#"{{"deviceName":"PC \"one\"","fingerprint":"AAAA-BBBB-CCCC-DDDD","os":"windows","build":"dev","#,
+                r#""port":51234,"address":"192.168.1.20","discoveryError":null,"#,
+                r#""pairing":{{"code":"482913","expiresAtMs":1700000000000}},"pairingNotice":null,"#,
+                r#""peers":[{{"id":"{}","fingerprint":"1111-2222-3333-4444","name":"Mac","os":"macos","paired":true,"#,
+                r#""status":"connected","address":"192.168.1.42","latencyMs":1,"localControls":true,"error":null}}]}}"#
+            ),
+            "ab".repeat(32)
+        );
+        assert_eq!(snapshot.to_json(), expected);
+
+        let empty = Snapshot { peers: Vec::new(), pairing: None, ..snapshot };
+        assert!(empty.to_json().ends_with(r#""pairing":null,"pairingNotice":null,"peers":[]}"#));
     }
 }

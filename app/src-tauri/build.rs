@@ -8,6 +8,8 @@ fn main() {
         .unwrap_or_else(|| "dev".into());
     println!("cargo:rustc-env=LANBRIDGE_BUILD={build}");
     println!("cargo:rerun-if-env-changed=GITHUB_SHA");
+    // The UI is embedded in the executable; rebuild when it changes.
+    println!("cargo:rerun-if-changed=../ui");
 
     tauri_build::build();
 }

@@ -4,8 +4,10 @@ name: macOS build
 # pushes to main it also replaces the macOS file in the rolling "latest"
 # release. Pull requests only build and test.
 #
-# The app is ad-hoc signed: there is no Apple Developer ID behind it, so
-# macOS asks the user to allow it on first launch. See the README.
+# The only tools involved are cargo and what ships with macOS: there is no
+# Node, npm or bundler. The app is ad-hoc signed: there is no Apple Developer
+# ID behind it, so macOS asks the user to allow it on first launch. See the
+# README.
 
 on:
   push:
@@ -23,47 +25,43 @@ permissions:
 jobs:
   build:
     runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: app/package-lock.json
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Install UI dependencies
-        working-directory: app
-        run: npm ci --ignore-scripts
-
+      # --locked: fail rather than use any dependency version that is not
+      # pinned, with its checksum, in Cargo.lock.
       - name: Test the core crates
         run: cargo test --locked --workspace --exclude lanbridge
 
-      - name: Build the app
-        working-directory: app
-        run: npx tauri build --target universal-apple-darwin -- --locked
+      - name: Build for Apple silicon
+        run: cargo build --locked --release -p lanbridge --target aarch64-apple-darwin
 
-      - name: Check the bundle
+      - name: Build for Intel
+        run: cargo build --locked --release -p lanbridge --target x86_64-apple-darwin
+
+      - name: Assemble the app and disk image
+        run: .github/scripts/bundle-macos.sh lanbridge-macos-universal.dmg
+
+      - name: Check the disk image
         run: |
           set -euo pipefail
-          app="target/universal-apple-darwin/release/bundle/macos/LanBridge.app"
-          # Both architectures in one binary.
+          mount="$(mktemp -d)"
+          hdiutil attach lanbridge-macos-universal.dmg -nobrowse -readonly -mountpoint "$mount"
+          app="$mount/LanBridge.app"
           archs="$(lipo -archs "$app/Contents/MacOS/lanbridge")"
-          echo "architectures: $archs"
           [[ "$archs" == *x86_64* && "$archs" == *arm64* ]]
-          # A valid (ad-hoc) signature over the whole bundle.
-          codesign --verify --deep --strict --verbose=2 "$app"
-          codesign --display --verbose=2 "$app" 2>&1 | grep -E "Identifier|Signature|TeamIdentifier"
-          # The local network prompt needs these keys.
+          codesign --verify --deep --strict "$app"
           plutil -extract NSLocalNetworkUsageDescription raw "$app/Contents/Info.plist"
-          plutil -extract NSBonjourServices json -o - "$app/Contents/Info.plist"
-
-      - name: Name the disk image
-        run: cp target/universal-apple-darwin/release/bundle/dmg/*.dmg lanbridge-macos-universal.dmg
+          plutil -extract CFBundleVersion raw "$app/Contents/Info.plist"
+          test -L "$mount/Applications"
+          hdiutil detach "$mount"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -6,5 +6,6 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+# No dependencies: the operating system calls this crate needs are declared
+# by hand next to where they are used.
 [dependencies]
-serde.workspace = true

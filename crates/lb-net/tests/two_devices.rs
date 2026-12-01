@@ -1,30 +1,30 @@
 //! Two full network services on one machine, talking over loopback TCP.
 //! Discovery is off, so the devices find each other by address.
 
-use std::future::Future;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
 
 use lb_net::{Net, NetError, Options, Snapshot};
 
 struct Device {
     net: Net,
+    changes: Receiver<Snapshot>,
     dir: PathBuf,
 }
 
 impl Device {
-    async fn start(name: &str) -> Device {
+    fn start(name: &str) -> Device {
         let mut suffix = [0u8; 8];
         getrandom::fill(&mut suffix).unwrap();
         let dir = std::env::temp_dir().join(format!("lanbridge-test-{name}-{}", u64::from_le_bytes(suffix)));
-        Device::start_in(dir).await
+        Device::start_in(dir)
     }
 
-    async fn start_in(dir: PathBuf) -> Device {
-        let net = Net::start(Options { dir: dir.clone(), build: "test".into(), discovery: false })
-            .await
-            .unwrap();
-        Device { net, dir }
+    fn start_in(dir: PathBuf) -> Device {
+        let net = Net::start(Options { dir: dir.clone(), build: "test".into(), discovery: false, on_activate: None }).unwrap();
+        let changes = net.subscribe();
+        Device { net, changes, dir }
     }
 
     fn addr(&self) -> String {
@@ -36,185 +36,220 @@ impl Device {
     }
 
     /// Waits until the published state satisfies `ready`.
-    async fn until(&self, what: &str, ready: impl Fn(&Snapshot) -> bool) -> Snapshot {
-        let mut rx = self.net.subscribe();
-        let wait = async {
-            loop {
-                {
-                    let snap = rx.borrow_and_update();
-                    if ready(&snap) {
-                        return snap.clone();
-                    }
-                }
-                rx.changed().await.unwrap();
+    fn until(&self, what: &str, ready: impl Fn(&Snapshot) -> bool) -> Snapshot {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let snapshot = self.net.snapshot();
+            if ready(&snapshot) {
+                return snapshot;
             }
-        };
-        within(what, wait).await
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "timed out waiting for: {what}\nlast state: {snapshot:#?}");
+            // Any change wakes the loop; the state is re-read from the source.
+            let _ = self.changes.recv_timeout(left.min(Duration::from_millis(250)));
+        }
     }
 
-    async fn stop(self) -> PathBuf {
-        self.net.shutdown().await;
+    fn stop(self) -> PathBuf {
+        self.net.shutdown();
         self.dir
     }
-}
-
-async fn within<T>(what: &str, fut: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(15), fut)
-        .await
-        .unwrap_or_else(|_| panic!("timed out waiting for: {what}"))
 }
 
 fn connected(snap: &Snapshot) -> bool {
     snap.peers.len() == 1 && snap.peers[0].status == "connected"
 }
 
-async fn paired_pair() -> (Device, Device) {
-    let a = Device::start("a").await;
-    let b = Device::start("b").await;
+fn paired_pair() -> (Device, Device) {
+    let a = Device::start("a");
+    let b = Device::start("b");
     b.net.start_pairing();
-    a.net.pair_with(&b.addr(), &b.code()).await.unwrap();
-    a.until("a connected", connected).await;
-    b.until("b connected", connected).await;
+    a.net.pair_with(&b.addr(), &b.code()).unwrap();
+    a.until("a connected", connected);
+    b.until("b connected", connected);
     (a, b)
 }
 
-async fn cleanup(devices: impl IntoIterator<Item = Device>) {
+fn cleanup(devices: impl IntoIterator<Item = Device>) {
     for d in devices {
-        let dir = d.stop().await;
+        let dir = d.stop();
         let _ = std::fs::remove_dir_all(dir);
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn pairing_connects_both_devices_and_closes_the_window() {
-    let (a, b) = paired_pair().await;
+#[test]
+fn pairing_connects_both_devices_and_closes_the_window() {
+    let (a, b) = paired_pair();
 
     let on_a = a.net.snapshot();
-    let on_b = b.until("pairing window closed", |s| s.pairing.is_none()).await;
+    let on_b = b.until("pairing window closed", |s| s.pairing.is_none());
     assert!(on_a.peers[0].paired && on_b.peers[0].paired);
     assert_eq!(on_a.peers[0].fingerprint, on_b.fingerprint);
     assert_eq!(on_b.peers[0].fingerprint, on_a.fingerprint);
     // Exactly one of the two holds the keyboard and mouse.
     assert_ne!(on_a.peers[0].local_controls, on_b.peers[0].local_controls);
 
-    a.until("latency measured", |s| s.peers[0].latency_ms.is_some()).await;
-    cleanup([a, b]).await;
+    a.until("latency measured", |s| s.peers[0].latency_ms.is_some());
+    cleanup([a, b]);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn the_controller_toggle_reaches_the_other_device() {
-    let (a, b) = paired_pair().await;
+#[test]
+fn the_controller_toggle_reaches_the_other_device() {
+    let (a, b) = paired_pair();
     let peer_on_a = a.net.snapshot().peers[0].id.clone();
     let peer_on_b = b.net.snapshot().peers[0].id.clone();
 
     for a_controls in [true, false, true] {
         a.net.set_role(&peer_on_a, a_controls);
-        b.until("toggle from a seen on b", |s| s.peers[0].local_controls != a_controls).await;
+        b.until("toggle from a seen on b", |s| s.peers[0].local_controls != a_controls);
     }
     // And from the other side.
     b.net.set_role(&peer_on_b, true);
-    a.until("toggle from b seen on a", |s| !s.peers[0].local_controls).await;
+    a.until("toggle from b seen on a", |s| !s.peers[0].local_controls);
 
-    cleanup([a, b]).await;
+    cleanup([a, b]);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_wrong_code_pairs_nothing_and_replaces_the_code() {
-    let a = Device::start("a").await;
-    let b = Device::start("b").await;
+#[test]
+fn a_wrong_code_pairs_nothing_and_replaces_the_code() {
+    let a = Device::start("a");
+    let b = Device::start("b");
     b.net.start_pairing();
     let shown = b.code();
     let wrong = if shown == "000000" { "000001" } else { "000000" };
 
-    let result = a.net.pair_with(&b.addr(), wrong).await;
+    let result = a.net.pair_with(&b.addr(), wrong);
     assert!(matches!(result, Err(NetError::PairingRejected)), "{result:?}");
     assert!(a.net.snapshot().peers.is_empty());
 
-    let after = b.until("new code shown", |s| s.pairing.as_ref().is_some_and(|p| p.code != shown)).await;
+    let after = b.until("new code shown", |s| s.pairing.as_ref().is_some_and(|p| p.code != shown));
     assert!(after.peers.is_empty());
     assert!(after.pairing_notice.is_some());
 
     // The old code no longer works; the new one does.
-    assert!(a.net.pair_with(&b.addr(), &shown).await.is_err());
-    a.net.pair_with(&b.addr(), &b.code()).await.unwrap();
-    a.until("connected with the new code", connected).await;
+    assert!(a.net.pair_with(&b.addr(), &shown).is_err());
+    let fresh = b.until("code replaced again", |s| s.pairing.as_ref().is_some_and(|p| p.code != after.pairing.as_ref().unwrap().code));
+    a.net.pair_with(&b.addr(), &fresh.pairing.unwrap().code).unwrap();
+    a.until("connected with the new code", connected);
 
-    cleanup([a, b]).await;
+    cleanup([a, b]);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn pairing_closes_after_repeated_wrong_codes() {
-    let a = Device::start("a").await;
-    let b = Device::start("b").await;
+#[test]
+fn pairing_closes_after_repeated_wrong_codes() {
+    let a = Device::start("a");
+    let b = Device::start("b");
     b.net.start_pairing();
     for _ in 0..5 {
         let shown = b.code();
         let wrong = if shown == "000000" { "000001" } else { "000000" };
-        assert!(a.net.pair_with(&b.addr(), wrong).await.is_err());
-        b.until("attempt counted", |s| s.pairing.as_ref().is_none_or(|p| p.code != shown)).await;
+        assert!(a.net.pair_with(&b.addr(), wrong).is_err());
+        b.until("attempt counted", |s| s.pairing.as_ref().is_none_or(|p| p.code != shown));
     }
     assert!(b.net.snapshot().pairing.is_none());
-    cleanup([a, b]).await;
+    cleanup([a, b]);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_device_that_is_not_pairing_ignores_pair_requests() {
-    let a = Device::start("a").await;
-    let b = Device::start("b").await;
-    let result = a.net.pair_with(&b.addr(), "123456").await;
+#[test]
+fn a_device_that_is_not_pairing_ignores_pair_requests() {
+    let a = Device::start("a");
+    let b = Device::start("b");
+    let result = a.net.pair_with(&b.addr(), "123456");
     assert!(matches!(result, Err(NetError::PairingRejected)), "{result:?}");
     assert!(b.net.snapshot().peers.is_empty());
-    cleanup([a, b]).await;
+    cleanup([a, b]);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn paired_devices_reconnect_after_a_restart_without_pairing_again() {
-    let (a, b) = paired_pair().await;
+#[test]
+fn paired_devices_reconnect_after_a_restart_without_pairing_again() {
+    let (a, b) = paired_pair();
     let b_addr = b.addr();
 
-    let b_dir = b.stop().await;
-    a.until("a notices b left", |s| s.peers[0].status != "connected").await;
+    let b_dir = b.stop();
+    a.until("a notices b left", |s| s.peers[0].status != "connected");
 
-    let b = Device::start_in(b_dir).await;
+    let b = Device::start_in(b_dir);
     assert_eq!(b.addr(), b_addr, "the listening port is kept across restarts");
-    a.until("a reconnected", connected).await;
-    b.until("b reconnected", connected).await;
+    a.until("a reconnected", connected);
+    b.until("b reconnected", connected);
 
-    cleanup([a, b]).await;
+    cleanup([a, b]);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn an_unpaired_device_is_refused_and_told_why() {
-    let (a, b) = paired_pair().await;
+#[test]
+fn an_unpaired_device_is_refused_and_told_why() {
+    let (a, b) = paired_pair();
     let a_on_b = b.net.snapshot().peers[0].id.clone();
 
     b.net.unpair(&a_on_b);
     assert!(b.net.snapshot().peers.is_empty());
 
     // `a` still has `b` on file and keeps trying; `b` hangs up on it.
-    let on_a = a.until("a sees the refusal", |s| s.peers[0].error.is_some()).await;
+    let on_a = a.until("a sees the refusal", |s| s.peers[0].error.is_some());
     assert_ne!(on_a.peers[0].status, "connected");
     assert!(b.net.snapshot().peers.is_empty());
 
-    cleanup([a, b]).await;
+    cleanup([a, b]);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_typed_address_connects_an_already_paired_device() {
-    let (a, b) = paired_pair().await;
+#[test]
+fn a_typed_address_connects_an_already_paired_device() {
+    let (a, b) = paired_pair();
     let a_addr = a.addr();
 
     // `b` learned of `a` from an incoming connection, so it has no address
     // on file for it. After `a` restarts on the same port, only a typed
     // address lets `b` dial; make sure that path works too.
-    let a_dir = a.stop().await;
-    b.until("b notices a left", |s| s.peers[0].status != "connected").await;
-    let a = Device::start_in(a_dir).await;
+    let a_dir = a.stop();
+    b.until("b notices a left", |s| s.peers[0].status != "connected");
+    let a = Device::start_in(a_dir);
     // `a` has `b`'s address and may get there first; either way both end connected.
-    let _ = b.net.connect_to(&a_addr).await;
-    a.until("a connected", connected).await;
-    b.until("b connected", connected).await;
+    let _ = b.net.connect_to(&a_addr);
+    a.until("a connected", connected);
+    b.until("b connected", connected);
 
-    assert!(b.net.connect_to("not an address").await.is_err());
-    cleanup([a, b]).await;
+    assert!(b.net.connect_to("not an address").is_err());
+    cleanup([a, b]);
+}
+
+#[test]
+fn settings_survive_a_restart() {
+    let (a, b) = paired_pair();
+    let before = a.net.snapshot();
+    let a_dir = a.stop();
+    let a = Device::start_in(a_dir);
+    let after = a.net.snapshot();
+    assert_eq!(after.fingerprint, before.fingerprint, "the device key is kept");
+    assert_eq!(after.port, before.port);
+    assert_eq!(after.peers.len(), 1);
+    assert_eq!(after.peers[0].id, before.peers[0].id);
+    assert_eq!(after.peers[0].local_controls, before.peers[0].local_controls);
+    cleanup([a, b]);
+}
+
+#[test]
+fn a_second_launch_asks_the_running_copy_to_show_itself() {
+    let mut suffix = [0u8; 8];
+    getrandom::fill(&mut suffix).unwrap();
+    let dir = std::env::temp_dir().join(format!("lanbridge-test-lock-{}", u64::from_le_bytes(suffix)));
+
+    let lock = lb_net::InstanceLock::acquire(&dir).unwrap();
+    assert!(lock.is_some(), "the first launch gets the lock");
+    assert!(lb_net::InstanceLock::acquire(&dir).unwrap().is_none(), "a second launch does not");
+
+    let (activated, was_activated) = std::sync::mpsc::channel();
+    let net = Net::start(Options {
+        dir: dir.clone(),
+        build: "test".into(),
+        discovery: false,
+        on_activate: Some(Box::new(move || activated.send(()).unwrap())),
+    })
+    .unwrap();
+    assert!(lb_net::activate_running(&dir));
+    was_activated.recv_timeout(Duration::from_secs(5)).expect("the running copy was asked to show itself");
+
+    net.shutdown();
+    drop(lock);
+    assert!(lb_net::InstanceLock::acquire(&dir).unwrap().is_some(), "the lock is free once the first copy is gone");
+    let _ = std::fs::remove_dir_all(dir);
 }

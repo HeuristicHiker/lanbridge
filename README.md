@@ -8,6 +8,9 @@ on each machine when you want it, and quitting it leaves nothing running.
 > and hold an encrypted connection. Keyboard, mouse and clipboard sharing are
 > the next milestone and are **not active yet**.
 
+**Security:** this tool is built to control a computer, so read
+[SECURITY.md](SECURITY.md). It starts with a short summary.
+
 ## Download
 
 The newest build of `main` is always here:
@@ -27,8 +30,7 @@ There is no installer. Put the `.exe` anywhere and run it.
 1. SmartScreen may say the publisher is unknown. Choose **More info**, then
    **Run anyway**.
 2. Windows Firewall asks whether to allow it. Allow it on **private**
-   networks. Without this the Mac cannot reach the PC, though the PC can still
-   reach the Mac.
+   networks only.
 
 ### First launch on macOS
 
@@ -75,46 +77,14 @@ Nothing that runs. The app is one ordinary user process, plus on Windows the
 WebView2 helper processes that draw its window and exit with it. It installs
 no service, driver, login item or scheduled task.
 
-It does keep two small folders of settings:
+It does keep two small folders:
 
 | | Windows | macOS |
 |---|---|---|
 | Device key, paired devices, port | `%APPDATA%\lanbridge` | `~/Library/Application Support/lanbridge` |
-| Web view cache | `%LOCALAPPDATA%\io.github.heuristichiker.lanbridge` | `~/Library/WebKit/io.github.heuristichiker.lanbridge` and `~/Library/Caches/io.github.heuristichiker.lanbridge` |
+| Web view cache | `%LOCALAPPDATA%\io.github.heuristichiker.lanbridge` | Folders named `io.github.heuristichiker.lanbridge` under `~/Library/WebKit` and `~/Library/Caches` |
 
 To remove lanbridge completely, delete the app and those folders.
-
-## Security
-
-This channel will carry every keystroke, so:
-
-- **Pairing.** The six digit code drives SPAKE2, a password-authenticated key
-  exchange: someone on your network gets one guess per attempt and learns
-  nothing they can test offline. A wrong guess replaces the code, and five
-  wrong guesses close pairing. Pairing exchanges each device's long-term
-  public key.
-- **Sessions.** Every connection is a `Noise_KK` handshake (X25519,
-  ChaCha20-Poly1305, BLAKE2s). Both sides must hold the key the other paired
-  with, and each session gets fresh keys. A device that is not paired is
-  disconnected before anything it sends is processed.
-- **Nothing machine-specific is in this repository.** Each machine picks a
-  random port on first run and keeps it, with its device key and paired
-  devices, in the settings folder above.
-- **Not hidden:** that two machines are running lanbridge, their names, and
-  the timing of packets. Someone watching your network cannot read
-  keystrokes, but can see when you are typing.
-
-The wire format is documented at the top of
-[`crates/lb-proto/src/lib.rs`](crates/lb-proto/src/lib.rs), pairing in
-[`pairing.rs`](crates/lb-net/src/pairing.rs) and sessions in
-[`session.rs`](crates/lb-net/src/session.rs).
-
-### Dependencies
-
-Third-party code is a risk for a tool like this, so versions are pinned:
-`Cargo.lock` and `package-lock.json` are committed, CI refuses to build with
-anything else, npm install scripts are disabled, and GitHub Actions are pinned
-to exact commits. Reducing the number of dependencies is ongoing work.
 
 ## Known limits
 
@@ -129,40 +99,42 @@ to exact commits. Reducing the number of dependencies is ongoing work.
 - **Unsigned builds.** See the first-launch steps above.
 - **Same network.** Both machines must be on the same LAN. Guest Wi-Fi and
   some mesh systems isolate devices from each other, which blocks both
-  discovery and connection.
+  discovery and connection. VPN addresses are not treated as local.
+
+More in [SECURITY.md](SECURITY.md#12-known-limits).
 
 ## Building from source
 
-Needs [Rust](https://rustup.rs) (stable), Node.js 20 or later, and on Windows
-the Visual Studio C++ build tools.
+Needs [Rust](https://rustup.rs) (stable) and, on Windows, the Visual Studio
+C++ build tools. There is no Node, npm or other build step.
 
 ```sh
-cd app
-npm ci --ignore-scripts
-npx tauri build --no-bundle        # Windows: target/release/lanbridge.exe
-npx tauri build                    # macOS: target/release/bundle/dmg/
+cargo test --workspace --exclude lanbridge     # protocol and networking tests
+cargo build --release -p lanbridge             # the app: target/release/lanbridge(.exe)
 ```
 
-Tests for the protocol and networking crates:
-
-```sh
-cargo test --workspace --exclude lanbridge
-```
+On macOS, [`bundle-macos.sh`](.github/scripts/bundle-macos.sh) turns the
+binaries into a signed `.app` inside a `.dmg`; the
+[workflow](.github/workflows/macos.yml) shows the exact steps.
 
 `cargo run -p lb-net --example probe -- --dir <folder>` runs the network
-service without the UI and prints its state, which is useful for checking
+service without the window and prints its state, which is useful for checking
 discovery between two machines.
+
+To work on the UI in a browser, serve the `app` folder with any static file
+server and open `/ui/index.html?scene=linked`.
 
 ### Layout
 
 | Path | What |
 |---|---|
-| `crates/lb-proto` | Wire format |
-| `crates/lb-net` | Device identity, pairing, encrypted sessions, discovery |
-| `crates/lb-input` | macOS permission checks; input capture and injection next |
-| `app` | The desktop app (Tauri shell and UI) |
+| `crates/lb-proto` | Wire format. No dependencies |
+| `crates/lb-net` | Device identity, pairing, encrypted sessions, discovery. Cryptography crates only |
+| `crates/lb-input` | macOS permission checks; input capture and injection next. No dependencies |
+| `app/src-tauri` | The desktop shell (Tauri) |
+| `app/ui` | The window: plain HTML, CSS and JavaScript, plus the fonts |
 
 ## Licence
 
 MIT. Bundled fonts (IBM Plex Sans Condensed, Cormorant Upright) are under the
-SIL Open Font License.
+SIL Open Font License; their licence texts are in `app/ui/fonts`.

@@ -35,7 +35,10 @@ impl Identity {
             }),
             Ok(_) => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("{} is damaged; delete it to create a new device key (paired devices must be paired again)", path.display()),
+                format!(
+                    "{} is damaged; delete it to create a new device key (paired devices must be paired again)",
+                    path.display()
+                ),
             )),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let id = Self::generate();

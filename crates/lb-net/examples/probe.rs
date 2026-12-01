@@ -1,6 +1,6 @@
 //! A headless lanbridge device for testing the network layer without the UI.
 //!
-//! It runs the same service as the app (listening, mDNS discovery, pairing,
+//! It runs the same service as the app (listening, discovery, pairing,
 //! sessions) and prints every state change as one JSON line.
 //!
 //! ```text
@@ -13,12 +13,11 @@
 //! to exercise discovery and pairing end to end.
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lb_net::{Net, Options};
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let mut dir = None;
     let mut seconds = 20u64;
     let mut show_code = None;
@@ -36,20 +35,17 @@ async fn main() {
     }
     let dir = dir.expect("--dir is required");
 
-    let net = Net::start(Options { dir, build: "probe".into(), discovery: true })
-        .await
-        .expect("network service starts");
+    let net = Net::start(Options { dir, build: "probe".into(), discovery: true, on_activate: None }).expect("network service starts");
+    let changes = net.subscribe();
     if show_code.is_some() {
         net.start_pairing();
     }
 
-    let mut changes = net.subscribe();
-    let deadline = tokio::time::sleep(Duration::from_secs(seconds));
-    tokio::pin!(deadline);
+    let deadline = Instant::now() + Duration::from_secs(seconds);
     let mut tried_pairing = false;
+    let mut snapshot = net.snapshot();
     loop {
-        let snapshot = changes.borrow_and_update().clone();
-        println!("{}", serde_json::to_string(&snapshot).unwrap());
+        println!("{}", snapshot.to_json());
 
         if let (Some(file), Some(pairing)) = (&show_code, &snapshot.pairing) {
             std::fs::write(file, &pairing.code).expect("code file is writable");
@@ -58,16 +54,16 @@ async fn main() {
             if let Some(peer) = snapshot.peers.iter().find(|p| !p.paired) {
                 if let Ok(code) = std::fs::read_to_string(file) {
                     tried_pairing = true;
-                    let result = net.pair_with(&peer.id, code.trim()).await;
+                    let result = net.pair_with(&peer.id, code.trim());
                     eprintln!("pair with {}: {result:?}", peer.name);
                 }
             }
         }
 
-        tokio::select! {
-            changed = changes.changed() => if changed.is_err() { break },
-            _ = &mut deadline => break,
+        match changes.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(next) => snapshot = next,
+            Err(_) => break,
         }
     }
-    net.shutdown().await;
+    net.shutdown();
 }

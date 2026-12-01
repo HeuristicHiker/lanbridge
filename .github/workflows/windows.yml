@@ -2,6 +2,8 @@ name: Windows build
 
 # Builds lanbridge.exe. On pushes to main it also replaces the Windows file in
 # the rolling "latest" release. Pull requests only build and test.
+#
+# The only tool involved is cargo: there is no Node, npm or other build step.
 
 on:
   push:
@@ -23,32 +25,20 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: app/package-lock.json
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Install UI dependencies
-        working-directory: app
-        run: npm ci --ignore-scripts
-
-      - name: Type-check the UI
-        working-directory: app
-        run: npm run check
-
+      # --locked: fail rather than use any dependency version that is not
+      # pinned, with its checksum, in Cargo.lock.
       - name: Test the core crates
         run: cargo test --locked --workspace --exclude lanbridge
 
       # A plain executable, no installer: nothing is written to the registry
       # and there is nothing to uninstall.
       - name: Build the app
-        working-directory: app
-        run: npx tauri build --no-bundle -- --locked
+        run: cargo build --locked --release -p lanbridge
 
       - name: Name the executable
         shell: bash

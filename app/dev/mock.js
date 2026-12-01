@@ -1,0 +1,107 @@
+// Development only. Lets the UI be opened in a plain browser, without the
+// app, by answering its commands with fixture data. It is outside the `ui`
+// folder, so it is not part of the built app.
+//
+// Serve the `app` folder with any static file server and open
+// /ui/index.html?scene=NAME, where NAME is one of: empty, found, pairing,
+// searching, linked, refused, permissions.
+
+const mac = {
+  id: 'b1'.repeat(32),
+  fingerprint: '7C2E-91AF-03D5-B86A',
+  name: 'Studio-Mac',
+  os: 'macos',
+  paired: true,
+  status: 'connected',
+  address: '192.168.1.42',
+  latencyMs: 1,
+  localControls: true,
+  error: null,
+};
+
+const base = {
+  deviceName: 'WORKSTATION',
+  fingerprint: 'A41B-5F0C-22E9-D713',
+  os: 'windows',
+  build: 'dev',
+  port: 51234,
+  address: '192.168.1.20',
+  discoveryError: null,
+  pairing: null,
+  pairingNotice: null,
+  peers: [],
+};
+
+const unpaired = { ...mac, paired: false, status: 'available', address: '192.168.1.42:50911', latencyMs: null };
+
+const scenes = {
+  empty: () => base,
+  found: () => ({ ...base, peers: [unpaired] }),
+  pairing: () => ({
+    ...base,
+    peers: [unpaired],
+    pairing: { code: '482913', expiresAtMs: Date.now() + 104000 },
+    pairingNotice: 'A wrong code was entered on the other device. The code has changed.',
+  }),
+  searching: () => ({
+    ...base,
+    peers: [{ ...mac, status: 'searching', latencyMs: null, address: '192.168.1.42:50911' }],
+  }),
+  linked: () => ({ ...base, peers: [mac] }),
+  refused: () => ({
+    ...base,
+    peers: [
+      {
+        ...mac,
+        status: 'searching',
+        latencyMs: null,
+        error: 'the other device refused the connection; it may have unpaired this one',
+      },
+    ],
+  }),
+  permissions: () => ({ ...base, os: 'macos', deviceName: 'Studio-Mac' }),
+};
+
+const scene = new URLSearchParams(location.search).get('scene') || 'linked';
+let state = (scenes[scene] || scenes.linked)();
+const perms =
+  scene === 'permissions'
+    ? { required: true, accessibility: true, inputMonitoring: false }
+    : { required: false, accessibility: true, inputMonitoring: true };
+const listeners = [];
+
+function change(next) {
+  state = next;
+  for (const handler of listeners) handler({ payload: state });
+}
+
+async function invoke(command, args = {}) {
+  switch (command) {
+    case 'get_state':
+      return state;
+    case 'permissions':
+      return perms;
+    case 'start_pairing':
+      return change({ ...state, pairing: { code: '482913', expiresAtMs: Date.now() + 120000 }, pairingNotice: null });
+    case 'cancel_pairing':
+      return change({ ...state, pairing: null, pairingNotice: null });
+    case 'set_role':
+      return change({
+        ...state,
+        peers: state.peers.map((p) => (p.id === args.id ? { ...p, localControls: args.localControls } : p)),
+      });
+    case 'unpair':
+      return change({ ...state, peers: state.peers.filter((p) => p.id !== args.id) });
+    case 'pair_with':
+      throw 'the code did not match, or pairing is not open on the other device';
+    case 'connect_to':
+      throw 'no answer from the other device';
+    default:
+      return undefined;
+  }
+}
+
+window.__TAURI__ = {
+  core: { invoke },
+  event: { listen: async (_name, handler) => listeners.push(handler) },
+};

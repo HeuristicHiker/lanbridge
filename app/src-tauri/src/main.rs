@@ -6,9 +6,10 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use lb_input::permissions::{self, Permission, Permissions};
-use lb_net::{Net, Options, Snapshot};
-use tauri::{Emitter, Manager, RunEvent, State};
+use lb_input::permissions::{self, Permission};
+use lb_net::{InstanceLock, Net, Options, Snapshot};
+use serde_json::{json, Value};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 
 /// The network service, or why it could not start. The window opens either
 /// way so a startup failure is shown instead of the app silently not appearing.
@@ -20,9 +21,15 @@ impl App {
     }
 }
 
+/// The core writes its own JSON; this only re-reads it into the form the
+/// window bridge takes.
+fn to_value(snapshot: &Snapshot) -> Value {
+    serde_json::from_str(&snapshot.to_json()).unwrap_or(Value::Null)
+}
+
 #[tauri::command]
-fn get_state(app: State<'_, App>) -> Result<Snapshot, String> {
-    Ok(app.net()?.snapshot())
+fn get_state(app: State<'_, App>) -> Result<Value, String> {
+    Ok(to_value(&app.net()?.snapshot()))
 }
 
 #[tauri::command]
@@ -37,9 +44,24 @@ fn cancel_pairing(app: State<'_, App>) -> Result<(), String> {
     Ok(())
 }
 
+/// Pairing and connecting wait on the network, so they run off the UI thread.
+async fn off_ui_thread<T: Send + 'static>(work: impl FnOnce() -> Result<T, lb_net::NetError> + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 async fn pair_with(app: State<'_, App>, target: String, code: String) -> Result<(), String> {
-    app.net()?.pair_with(&target, &code).await.map_err(|e| e.to_string())
+    let net = app.net()?.clone();
+    off_ui_thread(move || net.pair_with(&target, &code)).await
+}
+
+#[tauri::command]
+async fn connect_to(app: State<'_, App>, address: String) -> Result<(), String> {
+    let net = app.net()?.clone();
+    off_ui_thread(move || net.connect_to(&address)).await
 }
 
 #[tauri::command]
@@ -49,59 +71,68 @@ fn unpair(app: State<'_, App>, id: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn connect_to(app: State<'_, App>, address: String) -> Result<(), String> {
-    app.net()?.connect_to(&address).await.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
 fn set_role(app: State<'_, App>, id: String, local_controls: bool) -> Result<(), String> {
     app.net()?.set_role(&id, local_controls);
     Ok(())
 }
 
 #[tauri::command]
-fn permissions() -> Permissions {
-    permissions::check()
+fn permissions() -> Value {
+    let p = permissions::check();
+    json!({ "required": p.required, "accessibility": p.accessibility, "inputMonitoring": p.input_monitoring })
 }
 
 #[tauri::command]
-fn request_permission(permission: Permission) {
-    permissions::request(permission);
+fn request_permission(permission: String) {
+    if let Some(permission) = Permission::from_name(&permission) {
+        permissions::request(permission);
+    }
 }
 
 #[tauri::command]
-fn open_permission_settings(permission: Permission) {
-    permissions::open_settings(permission);
+fn open_permission_settings(permission: String) {
+    if let Some(permission) = Permission::from_name(&permission) {
+        permissions::open_settings(permission);
+    }
+}
+
+fn show_window(handle: &AppHandle) {
+    if let Some(window) = handle.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
 }
 
 fn main() {
-    let mut builder = tauri::Builder::default();
+    let dir = lb_net::default_dir();
 
-    // A second launch focuses the running window instead of starting another
-    // copy. Skipped when a test instance is pointed at its own settings folder.
-    if std::env::var_os("LANBRIDGE_CONFIG_DIR").is_none() {
-        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.set_focus();
-            }
-        }));
-    }
+    // One copy per settings folder. A second launch asks the first to show
+    // its window and exits. If the lock cannot even be tried, carry on: the
+    // window will report whatever is wrong with the folder.
+    let _lock = match InstanceLock::acquire(&dir) {
+        Ok(Some(lock)) => Some(lock),
+        Ok(None) => {
+            lb_net::activate_running(&dir);
+            return;
+        }
+        Err(_) => None,
+    };
 
-    let app = builder
-        .setup(|app| {
-            let started = tauri::async_runtime::block_on(Net::start(Options {
-                dir: lb_net::default_dir(),
+    let app = tauri::Builder::default()
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            let started = Net::start(Options {
+                dir,
                 build: env!("LANBRIDGE_BUILD").into(),
                 discovery: true,
-            }));
+                on_activate: Some(Box::new(move || show_window(&handle))),
+            });
             if let Ok(net) = &started {
-                let mut changes = net.subscribe();
+                let changes = net.subscribe();
                 let handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    while changes.changed().await.is_ok() {
-                        let snapshot = changes.borrow_and_update().clone();
-                        let _ = handle.emit("state", snapshot);
+                std::thread::spawn(move || {
+                    for snapshot in changes {
+                        let _ = handle.emit("state", to_value(&snapshot));
                     }
                 });
             }
@@ -126,7 +157,7 @@ fn main() {
     app.run(|handle, event| {
         if let RunEvent::Exit = event {
             if let Some(Ok(net)) = handle.try_state::<App>().map(|app| app.0.clone()) {
-                tauri::async_runtime::block_on(net.shutdown());
+                net.shutdown();
             }
         }
     });

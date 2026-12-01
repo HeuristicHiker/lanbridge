@@ -11,7 +11,7 @@
 //! payloads they do know, so fields and messages can be added without a
 //! version bump. [`PROTOCOL_VERSION`] changes only for incompatible changes.
 
-use thiserror::Error;
+use std::fmt;
 
 /// Bumped only when two builds can no longer talk to each other.
 pub const PROTOCOL_VERSION: u16 = 1;
@@ -19,8 +19,11 @@ pub const PROTOCOL_VERSION: u16 = 1;
 /// First four bytes of every connection.
 pub const MAGIC: [u8; 4] = *b"LBR1";
 
-/// mDNS service type the app advertises and browses for.
-pub const SERVICE_TYPE: &str = "_lanbridge._tcp.local.";
+/// UDP port of the LAN discovery beacon. Every device listens here for
+/// broadcast announcements; see `lb-net`'s discovery module for the packets.
+/// The TCP port sessions use is different on every machine and is carried in
+/// the announcement.
+pub const DISCOVERY_PORT: u16 = 47600;
 
 /// Largest frame body. Noise transport messages cannot exceed this.
 pub const MAX_FRAME: usize = 65535;
@@ -40,6 +43,9 @@ pub enum ConnKind {
     Pair = 1,
     /// A session between two already paired devices.
     Session = 2,
+    /// A second launch on the same machine asking the running app to show
+    /// its window. Honoured only from the loopback address; nothing follows.
+    Activate = 3,
 }
 
 impl ConnKind {
@@ -47,6 +53,7 @@ impl ConnKind {
         match b {
             1 => Some(Self::Pair),
             2 => Some(Self::Session),
+            3 => Some(Self::Activate),
             _ => None,
         }
     }
@@ -86,7 +93,7 @@ impl Os {
         }
     }
 
-    fn to_byte(self) -> u8 {
+    pub fn to_byte(self) -> u8 {
         match self {
             Os::Other => 0,
             Os::Windows => 1,
@@ -94,7 +101,7 @@ impl Os {
         }
     }
 
-    fn from_byte(b: u8) -> Self {
+    pub fn from_byte(b: u8) -> Self {
         match b {
             1 => Os::Windows,
             2 => Os::MacOs,
@@ -103,20 +110,29 @@ impl Os {
     }
 }
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum DecodeError {
-    #[error("message is shorter than its fields")]
     Truncated,
-    #[error("text field is not valid UTF-8")]
     BadText,
-    #[error("field is longer than the protocol allows")]
     TooLong,
-    #[error("empty message")]
     Empty,
     /// Not an error for the connection: the receiver skips the message.
-    #[error("unknown message type {0:#04x}")]
     UnknownType(u8),
 }
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DecodeError::Truncated => f.write_str("message is shorter than its fields"),
+            DecodeError::BadText => f.write_str("text field is not valid UTF-8"),
+            DecodeError::TooLong => f.write_str("field is longer than the protocol allows"),
+            DecodeError::Empty => f.write_str("empty message"),
+            DecodeError::UnknownType(ty) => write!(f, "unknown message type {ty:#04x}"),
+        }
+    }
+}
+
+impl std::error::Error for DecodeError {}
 
 /// Which side holds the keyboard and mouse, as last decided by a user.
 ///

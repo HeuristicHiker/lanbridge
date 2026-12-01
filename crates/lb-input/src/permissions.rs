@@ -8,10 +8,7 @@
 //! macOS grants these per app in System Settings; an app can only ask and
 //! check. Windows has no equivalent, so there everything reports as granted.
 
-use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Permissions {
     /// False on systems that have no such permissions.
     pub required: bool,
@@ -19,11 +16,21 @@ pub struct Permissions {
     pub input_monitoring: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Permission {
     Accessibility,
     InputMonitoring,
+}
+
+impl Permission {
+    /// The permission the UI refers to by this name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "accessibility" => Some(Permission::Accessibility),
+            "inputMonitoring" => Some(Permission::InputMonitoring),
+            _ => None,
+        }
+    }
 }
 
 /// Current state, cheap enough to poll.

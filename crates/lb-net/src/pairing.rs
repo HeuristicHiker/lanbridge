@@ -21,9 +21,10 @@
 //!                                       stored the initiator's key
 //! ```
 
+use std::io::{Read, Write};
+
 use lb_proto::{ConnKind, Hello, MAGIC, PROTOCOL_VERSION};
 use spake2::{Ed25519Group, Identity as SpakeId, Password, Spake2};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 use crate::identity::Identity;
 use crate::wire::{closed_by_peer, read_frame, write_frame};
@@ -56,35 +57,29 @@ pub fn new_code() -> String {
 
 /// Runs the pairing exchange as the side that typed the code. Sends the
 /// connection preamble itself.
-pub async fn initiate<S>(stream: &mut S, code: &str, id: &Identity, hello: &Hello) -> Result<Paired, NetError>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
+pub fn initiate<S: Read + Write>(stream: &mut S, code: &str, id: &Identity, hello: &Hello) -> Result<Paired, NetError> {
     // The responder never explains a refusal: with pairing closed or a wrong
     // code it just hangs up, so that is what a dropped connection means here.
-    initiate_inner(stream, code, id, hello).await.map_err(|e| match e {
+    initiate_inner(stream, code, id, hello).map_err(|e| match e {
         NetError::Io(io) if closed_by_peer(&io) => NetError::PairingRejected,
         other => other,
     })
 }
 
-async fn initiate_inner<S>(stream: &mut S, code: &str, id: &Identity, hello: &Hello) -> Result<Paired, NetError>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
+fn initiate_inner<S: Read + Write>(stream: &mut S, code: &str, id: &Identity, hello: &Hello) -> Result<Paired, NetError> {
     let mut preamble = MAGIC.to_vec();
     preamble.push(ConnKind::Pair as u8);
-    stream.write_all(&preamble).await?;
+    stream.write_all(&preamble)?;
 
     let (spake, msg_a) = Spake2::<Ed25519Group>::start_a(
         &Password::new(code.as_bytes()),
         &SpakeId::new(SPAKE_INITIATOR),
         &SpakeId::new(SPAKE_RESPONDER),
     );
-    write_frame(stream, &msg_a).await?;
+    write_frame(stream, &msg_a)?;
 
     let mut frame = Vec::new();
-    read_frame(stream, &mut frame).await?;
+    read_frame(stream, &mut frame)?;
     let psk = psk_from(spake.finish(&frame))?;
 
     let mut noise = snow::Builder::new(PAIR_PARAMS.parse()?)
@@ -96,18 +91,18 @@ where
     let mut payload = [0u8; 1024];
 
     let n = noise.write_message(&[], &mut out)?;
-    write_frame(stream, &out[..n]).await?;
+    write_frame(stream, &out[..n])?;
 
-    read_frame(stream, &mut frame).await?;
+    read_frame(stream, &mut frame)?;
     let n = noise.read_message(&frame, &mut payload).map_err(|_| NetError::PairingRejected)?;
     let peer_hello = checked_hello(&payload[..n])?;
 
     let n = noise.write_message(&hello.encode(), &mut out)?;
-    write_frame(stream, &out[..n]).await?;
+    write_frame(stream, &out[..n])?;
 
     let peer_key = remote_static(&noise)?;
     let transport = noise.into_stateless_transport_mode()?;
-    read_frame(stream, &mut frame).await?;
+    read_frame(stream, &mut frame)?;
     let n = transport.read_message(0, &frame, &mut payload)?;
     if &payload[..n] != ACK {
         return Err(NetError::Protocol("unexpected pairing confirmation"));
@@ -122,20 +117,20 @@ where
 /// `store` runs once the initiator is authenticated and must persist its key;
 /// only then is the confirmation sent, so the initiator never believes in a
 /// pairing this side failed to save.
-pub async fn respond<S, F>(stream: &mut S, code: &str, id: &Identity, hello: &Hello, store: F) -> Result<Paired, NetError>
+pub fn respond<S, F>(stream: &mut S, code: &str, id: &Identity, hello: &Hello, store: F) -> Result<Paired, NetError>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: Read + Write,
     F: FnOnce(&Paired) -> Result<(), NetError>,
 {
     let mut frame = Vec::new();
-    read_frame(stream, &mut frame).await?;
+    read_frame(stream, &mut frame)?;
     let (spake, msg_b) = Spake2::<Ed25519Group>::start_b(
         &Password::new(code.as_bytes()),
         &SpakeId::new(SPAKE_INITIATOR),
         &SpakeId::new(SPAKE_RESPONDER),
     );
     let psk = psk_from(spake.finish(&frame))?;
-    write_frame(stream, &msg_b).await?;
+    write_frame(stream, &msg_b)?;
 
     let mut noise = snow::Builder::new(PAIR_PARAMS.parse()?)
         .prologue(PROLOGUE)?
@@ -145,15 +140,15 @@ where
     let mut out = [0u8; 1024];
     let mut payload = [0u8; 1024];
 
-    read_frame(stream, &mut frame).await?;
+    read_frame(stream, &mut frame)?;
     // The first Noise message is already keyed by the code: a wrong guess
     // fails authentication here, before this side has sent anything secret.
     noise.read_message(&frame, &mut payload).map_err(|_| NetError::PairingRejected)?;
 
     let n = noise.write_message(&hello.encode(), &mut out)?;
-    write_frame(stream, &out[..n]).await?;
+    write_frame(stream, &out[..n])?;
 
-    read_frame(stream, &mut frame).await?;
+    read_frame(stream, &mut frame)?;
     let n = noise.read_message(&frame, &mut payload)?;
     let paired = Paired { peer_key: remote_static(&noise)?, hello: checked_hello(&payload[..n])? };
 
@@ -161,7 +156,7 @@ where
 
     let transport = noise.into_stateless_transport_mode()?;
     let n = transport.write_message(0, ACK, &mut out)?;
-    write_frame(stream, &out[..n]).await?;
+    write_frame(stream, &out[..n])?;
     Ok(paired)
 }
 
@@ -190,37 +185,34 @@ pub(crate) fn checked_hello(bytes: &[u8]) -> Result<Hello, NetError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lb_proto::{Os, RoleClaim};
+    use crate::testing::{hello, skip_preamble, tcp_pair};
+    use std::thread;
 
-    fn hello(name: &str) -> Hello {
-        Hello {
-            version: PROTOCOL_VERSION,
-            os: Os::Windows,
-            name: name.into(),
-            build: "test".into(),
-            role: RoleClaim { counter: 0, sender_controls: false },
-        }
-    }
+    type Outcome = Result<Paired, NetError>;
 
-    async fn run(code_typed: &'static str, code_shown: &'static str) -> (Result<Paired, NetError>, Result<Paired, NetError>, [u8; 32], [u8; 32]) {
-        let (mut a, mut b) = tokio::io::duplex(4096);
+    fn run(code_typed: &'static str, code_shown: &'static str, store_fails: bool) -> (Outcome, Outcome, [u8; 32], [u8; 32]) {
+        let (mut a, mut b) = tcp_pair();
         let id_a = Identity::generate();
         let id_b = Identity::generate();
         let (key_a, key_b) = (*id_a.public(), *id_b.public());
-        let responder = tokio::spawn(async move {
-            // The accept loop normally consumes the preamble.
-            let mut preamble = [0u8; 5];
-            tokio::io::AsyncReadExt::read_exact(&mut b, &mut preamble).await.unwrap();
-            respond(&mut b, code_shown, &id_b, &hello("shows"), |_| Ok(())).await
+        let responder = thread::spawn(move || {
+            skip_preamble(&mut b, ConnKind::Pair);
+            respond(&mut b, code_shown, &id_b, &hello("shows"), |_| {
+                if store_fails {
+                    Err(NetError::Protocol("disk full"))
+                } else {
+                    Ok(())
+                }
+            })
         });
-        let initiated = initiate(&mut a, code_typed, &id_a, &hello("types")).await;
+        let initiated = initiate(&mut a, code_typed, &id_a, &hello("types"));
         drop(a);
-        (initiated, responder.await.unwrap(), key_a, key_b)
+        (initiated, responder.join().unwrap(), key_a, key_b)
     }
 
-    #[tokio::test]
-    async fn matching_code_exchanges_device_keys() {
-        let (initiated, responded, key_a, key_b) = run("123456", "123456").await;
+    #[test]
+    fn matching_code_exchanges_device_keys() {
+        let (initiated, responded, key_a, key_b) = run("123456", "123456", false);
         let (initiated, responded) = (initiated.unwrap(), responded.unwrap());
         assert_eq!(initiated.peer_key, key_b);
         assert_eq!(responded.peer_key, key_a);
@@ -228,26 +220,18 @@ mod tests {
         assert_eq!(responded.hello.name, "types");
     }
 
-    #[tokio::test]
-    async fn wrong_code_is_rejected_on_both_sides() {
-        let (initiated, responded, _, _) = run("123456", "654321").await;
+    #[test]
+    fn wrong_code_is_rejected_on_both_sides() {
+        let (initiated, responded, _, _) = run("123456", "654321", false);
         assert!(matches!(initiated, Err(NetError::PairingRejected)), "{initiated:?}");
         assert!(matches!(responded, Err(NetError::PairingRejected)), "{responded:?}");
     }
 
-    #[tokio::test]
-    async fn a_failed_store_leaves_the_initiator_unpaired() {
-        let (mut a, mut b) = tokio::io::duplex(4096);
-        let id_a = Identity::generate();
-        let id_b = Identity::generate();
-        let responder = tokio::spawn(async move {
-            let mut preamble = [0u8; 5];
-            tokio::io::AsyncReadExt::read_exact(&mut b, &mut preamble).await.unwrap();
-            respond(&mut b, "111111", &id_b, &hello("shows"), |_| Err(NetError::Protocol("disk full"))).await
-        });
-        let initiated = initiate(&mut a, "111111", &id_a, &hello("types")).await;
+    #[test]
+    fn a_failed_store_leaves_the_initiator_unpaired() {
+        let (initiated, responded, _, _) = run("111111", "111111", true);
         assert!(initiated.is_err());
-        assert!(responder.await.unwrap().is_err());
+        assert!(responded.is_err());
     }
 
     #[test]
