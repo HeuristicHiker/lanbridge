@@ -128,6 +128,11 @@ const FLAG_CONTROL: u64 = 0x0004_0000;
 const FLAG_OPTION: u64 = 0x0008_0000;
 const FLAG_COMMAND: u64 = 0x0010_0000;
 const MODIFIER_FLAGS: u64 = FLAG_SHIFT | FLAG_CONTROL | FLAG_OPTION | FLAG_COMMAND;
+/// Set on keys of the numeric keypad, and on the arrow keys.
+const FLAG_KEYPAD: u64 = 0x0020_0000;
+/// Set while Fn (Globe) is held, and by macOS itself on the keys a compact
+/// keyboard reaches through Fn: arrows, navigation and function keys.
+const FLAG_FN: u64 = 0x0080_0000;
 
 const SESSION_TAP: u32 = 1;
 const HID_TAP: u32 = 0;
@@ -625,22 +630,25 @@ impl Injection {
         }
     }
 
-    /// Marks the event as ours, stamps the held modifiers on it, posts it
-    /// and releases it.
+    /// Marks the event as ours, stamps the held modifiers and `key_flags`
+    /// on it, posts it and releases it.
     ///
     /// # Safety
     /// `event` must be a valid event owned by the caller, or null.
-    unsafe fn post(&self, event: Ref) {
+    unsafe fn post(&self, event: Ref, key_flags: u64) {
         if event.is_null() {
             return;
         }
         // SAFETY: `event` is valid and owned here; it is released once.
         unsafe {
             CGEventSetIntegerValueField(event, FIELD_USER_DATA, POSTED_BY_US);
-            // Keep whatever else macOS set (such as the keypad flag on arrow
-            // keys) and replace only the four modifier bits.
-            let flags = CGEventGetFlags(event);
-            CGEventSetFlags(event, (flags & !MODIFIER_FLAGS) | self.flags);
+            // A new event starts with the flags of whatever was posted
+            // last. The modifier, Fn and keypad bits are therefore set from
+            // what this event is, never inherited: once an arrow key has
+            // gone by, an inherited Fn bit turns a plain E into Fn+E (the
+            // emoji picker), F into full screen, and so on.
+            let inherited = CGEventGetFlags(event) & !(MODIFIER_FLAGS | FLAG_FN | FLAG_KEYPAD);
+            CGEventSetFlags(event, inherited | self.flags | key_flags);
             CGEventPost(HID_TAP, event);
             CFRelease(event as *const c_void);
         }
@@ -648,6 +656,20 @@ impl Injection {
 
     fn held_button(&self) -> Option<u8> {
         (0..5u8).find(|b| self.buttons_down & (1 << b) != 0)
+    }
+}
+
+/// The flags macOS puts on a real press of this key, besides modifiers.
+fn key_flags(usage: u16) -> u64 {
+    match usage {
+        // Arrows.
+        0x4F..=0x52 => FLAG_FN | FLAG_KEYPAD,
+        // F1 to F12; Print Screen, Scroll Lock and Pause (F13 to F15 on a
+        // Mac); Insert, Home, Page Up, Delete, End, Page Down; F13 to F24.
+        0x3A..=0x4E | 0x68..=0x73 => FLAG_FN,
+        // Num Lock (Clear) and the rest of the numeric keypad.
+        0x53..=0x63 => FLAG_KEYPAD,
+        _ => 0,
     }
 }
 
@@ -687,7 +709,7 @@ impl Backend for Injection {
                 CGEventSetIntegerValueField(event, FIELD_DELTA_X, dx.round() as i64);
                 CGEventSetIntegerValueField(event, FIELD_DELTA_Y, dy.round() as i64);
             }
-            self.post(event);
+            self.post(event, 0);
         }
     }
 
@@ -718,7 +740,7 @@ impl Backend for Injection {
             if !event.is_null() {
                 CGEventSetIntegerValueField(event, FIELD_CLICK_STATE, self.click_count);
             }
-            self.post(event);
+            self.post(event, 0);
         }
     }
 
@@ -731,7 +753,7 @@ impl Backend for Injection {
         // SAFETY: as in `pointer_to`.
         unsafe {
             let event = CGEventCreateScrollWheelEvent2(std::ptr::null_mut(), SCROLL_UNIT_PIXEL, 2, y, x, 0);
-            self.post(event);
+            self.post(event, 0);
         }
     }
 
@@ -759,7 +781,7 @@ impl Backend for Injection {
                 // key presses.
                 CGEventSetType(event, FLAGS_CHANGED);
             }
-            self.post(event);
+            self.post(event, key_flags(usage));
         }
     }
 }
