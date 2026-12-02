@@ -79,7 +79,10 @@ again.
    **Devices** within a few seconds.
 2. On one machine choose **Show pairing code**. On the other, choose **Pair**
    next to the first machine and type the six digits.
-3. From then on the two connect by themselves whenever both are open.
+3. They stay connected until you unpair or quit. Quitting LanBridge on
+   either machine unpairs both, so the next time you open it nothing is
+   connected: choose **Pair** next to the other machine, which is still
+   remembered and needs no code.
 
 If a machine does not appear, choose **Pair by address** and type the address
 shown under **This device** on the other machine, for example

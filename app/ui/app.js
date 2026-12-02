@@ -11,6 +11,8 @@ const ui = {
   snap: null,
   fatal: null,
   perms: null,
+  /** On Windows, whether the app runs as administrator; null elsewhere, undefined until asked. */
+  elevated: undefined,
   permsSkipped: false,
   /** The one inline form open at a time: {kind: 'pair'|'pairByAddress'|'address', id?, name?}. */
   form: null,
@@ -51,6 +53,7 @@ const api = {
   installUpdate: () => invoke('install_update'),
   showDownload: (path) => invoke('show_download', { path }),
   permissions: () => invoke('permissions'),
+  privileges: () => invoke('privileges'),
   requestPermission: (permission) => invoke('request_permission', { permission }),
   openPermissionSettings: (permission) => invoke('open_permission_settings', { permission }),
 };
@@ -610,6 +613,20 @@ function mainView() {
         h('dt', null, 'Key'),
         h('dd', { class: 'selectable' }, snap.fingerprint),
       ),
+      ui.elevated === false &&
+        h(
+          'p',
+          { class: 'caption' },
+          h('span', { class: 'notice' }, 'Note.'),
+          ' LanBridge is running as a normal user. While the other machine controls this one, it cannot click or type in apps that are running as administrator.',
+        ),
+      ui.elevated === true &&
+        h(
+          'p',
+          { class: 'caption' },
+          h('span', { class: 'notice' }, 'Note.'),
+          ' LanBridge is running as administrator. While the other machine controls this one, it can use apps that are running as administrator too.',
+        ),
       snap.pairing
         ? h(
             'div',
@@ -634,7 +651,7 @@ function mainView() {
 
     updatesPane(),
 
-    h('footer', { class: 'caption' }, 'Closing this window quits LanBridge; nothing keeps running.'),
+    h('footer', { class: 'caption' }, 'Closing this window unpairs the other machine and quits LanBridge; nothing keeps running.'),
   );
 }
 
@@ -766,6 +783,10 @@ function start() {
       }
     });
   refreshPerms();
+  api.privileges().then((privileges) => {
+    ui.elevated = privileges ? privileges.elevated : null;
+    render();
+  });
   setInterval(() => {
     // Only the countdown text changes each second; nothing is redrawn.
     const left = document.getElementById('pairing-left');

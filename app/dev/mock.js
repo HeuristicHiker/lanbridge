@@ -100,6 +100,8 @@ async function invoke(command, args = {}) {
   switch (command) {
     case 'get_state':
       return state;
+    case 'privileges':
+      return { elevated: state.os === 'windows' ? false : null };
     case 'permissions':
       return perms;
     case 'start_pairing':

@@ -170,6 +170,13 @@ fn permissions() -> Value {
     json!({ "required": p.required, "accessibility": p.accessibility, "inputMonitoring": p.input_monitoring })
 }
 
+/// Whether the app is running as administrator: true or false on Windows,
+/// null elsewhere.
+#[tauri::command]
+fn privileges() -> Value {
+    json!({ "elevated": permissions::elevated() })
+}
+
 #[tauri::command]
 fn request_permission(permission: String) {
     if let Some(permission) = Permission::from_name(&permission) {
@@ -248,6 +255,7 @@ fn main() {
             install_update,
             show_download,
             permissions,
+            privileges,
             request_permission,
             open_permission_settings,
         ])
@@ -265,10 +273,15 @@ fn main() {
                 std::thread::sleep(std::time::Duration::from_secs(3));
                 std::process::exit(0);
             });
-            // Hands back any captured input and removes every hook before
-            // the process ends.
             if let Some(app) = handle.try_state::<App>() {
                 if let Ok(core) = &app.0 {
+                    // Quitting unpairs, on both machines: the other one is
+                    // told, so it stops trying to reach this one, and the
+                    // next time the app opens nothing connects until
+                    // someone chooses Pair. The devices stay remembered.
+                    core.net().unpair_all();
+                    // Hands back any captured input and removes every hook
+                    // before the process ends.
                     core.shutdown();
                 }
             }

@@ -50,6 +50,56 @@ pub fn open_settings(permission: Permission) {
     imp::open_settings(permission)
 }
 
+/// Whether this process is running as administrator on Windows, where it
+/// decides which windows another machine's input can reach: Windows does
+/// not let a normal program send input to an administrator's window.
+/// `None` on systems where the question does not arise, or if Windows
+/// would not say.
+pub fn elevated() -> Option<bool> {
+    elevation::get()
+}
+
+#[cfg(target_os = "windows")]
+mod elevation {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(process: isize, access: u32, token: *mut isize) -> i32;
+        fn GetTokenInformation(token: isize, class: i32, info: *mut u32, len: u32, returned: *mut u32) -> i32;
+    }
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    /// The class of token information that is one number: elevated or not.
+    const TOKEN_ELEVATION: i32 = 20;
+
+    pub fn get() -> Option<bool> {
+        // SAFETY: the pseudo-handle for this process needs no closing; the
+        // token handle is closed here; the buffer is the four bytes asked for.
+        unsafe {
+            let mut token = 0isize;
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return None;
+            }
+            let (mut elevated, mut returned) = (0u32, 0u32);
+            let ok = GetTokenInformation(token, TOKEN_ELEVATION, &mut elevated, 4, &mut returned) != 0;
+            CloseHandle(token);
+            ok.then_some(elevated != 0)
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod elevation {
+    pub fn get() -> Option<bool> {
+        None
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use super::{Permission, Permissions};

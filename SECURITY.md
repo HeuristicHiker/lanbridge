@@ -144,6 +144,13 @@ app does.
   three times within thirty seconds, it is left off and the window says so,
   rather than switched back on to stall input again. It is not started at
   all unless both permissions are granted at that moment.
+- **Quitting unpairs.** Closing the app unpairs every device, on both
+  machines, before it exits. The next time it is opened nothing connects
+  until someone chooses **Pair**; a machine that is switched on with
+  LanBridge left open cannot be reached by one that was quit and reopened
+  later without that click. If the app is killed, or the machine loses
+  power, there is no chance to do this, and the two reconnect by
+  themselves when both are next open.
 - **Quitting always ends the process.** The first thing done on quitting is
   to give the keyboard, mouse and pointer back, without waiting for
   anything. The orderly shutdown that follows is given three seconds, after
@@ -384,10 +391,10 @@ The interface is plain HTML, CSS and JavaScript shown in the system web view
   network, including fonts.
 - The content security policy allows scripts, styles and fonts from the app
   itself only: no inline scripts, no `eval`, no remote origins.
-- The page can call eighteen commands in the app (read state, start or
+- The page can call nineteen commands in the app (read state, start or
   cancel pairing, pair, connect, unpair, pair again, forget, set role, set
-  the screen arrangement, five for updates, and three for the macOS
-  permission screen)
+  the screen arrangement, five for updates, three for the macOS permission
+  screen, and one that says whether the app is running as administrator)
   and subscribe to the state updates the app pushes.
   Everything else in Tauri's built-in API is switched off, and the page has
   no file, shell or general network access.
