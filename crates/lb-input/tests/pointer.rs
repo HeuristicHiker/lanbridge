@@ -132,3 +132,68 @@ fn the_pointer_is_hidden_after_crossing_an_edge() {
     assert_eq!(during, 0, "the pointer must be hidden while capturing (parked at {},{})", parked.x, parked.y);
     assert_ne!(after, 0, "the pointer must come back when capturing ends");
 }
+
+/// Whoever owns the capture must keep saying it is alive. If it stops, the
+/// hooks give the keyboard and mouse back by themselves.
+#[test]
+#[ignore = "captures the keyboard and mouse for about three seconds"]
+fn capturing_ends_by_itself_when_its_owner_goes_quiet() {
+    const MOVE: u32 = 0x0001;
+
+    lb_input::init();
+    let (seen, events) = mpsc::channel();
+    let capture = Capture::start(move |event| {
+        let _ = seen.send(event);
+    })
+    .expect("the input thread starts");
+    capture.watch(Some(Edge::Top));
+    let mut start = Point::default();
+    // SAFETY: the point is valid for writes; the rest are plain values.
+    unsafe {
+        GetCursorPos(&mut start);
+        SetCursorPos(400, 400);
+    }
+    sleep(Duration::from_millis(150));
+    capture.grab();
+
+    // Kept alive, it keeps capturing well past the limit.
+    for _ in 0..12 {
+        sleep(Duration::from_millis(200));
+        capture.heartbeat();
+    }
+    let mut held = Point::default();
+    // SAFETY: the point is valid for writes; the rest are plain values.
+    unsafe {
+        mouse_event(MOVE, 40, 0, 0, 0);
+        sleep(Duration::from_millis(200));
+        GetCursorPos(&mut held);
+    }
+    let gave_up_early = events.try_iter().any(|event| event == CaptureEvent::GaveUp);
+    // Still capturing: the motion was swallowed, so the pointer stayed put.
+    let still_capturing = held.x == 400;
+
+    // Left without a heartbeat, the next thing the hooks see ends it.
+    sleep(Duration::from_millis(2300));
+    let mut before = Point::default();
+    let mut after = Point::default();
+    // SAFETY: the points are valid for writes; the rest are plain values.
+    unsafe {
+        GetCursorPos(&mut before);
+        mouse_event(MOVE, 40, 0, 0, 0);
+    }
+    sleep(Duration::from_millis(300));
+    // SAFETY: as above.
+    unsafe { GetCursorPos(&mut after) };
+    let gave_up = events.try_iter().any(|event| event == CaptureEvent::GaveUp);
+    let shown_again = pointer_image() != 0;
+    drop(capture);
+    // SAFETY: plain values only.
+    unsafe { SetCursorPos(start.x, start.y) };
+    eprintln!("gave up early: {gave_up_early}, gave up: {gave_up}, pointer {} -> {}", before.x, after.x);
+
+    assert!(!gave_up_early, "a capture that is kept alive is not abandoned");
+    assert!(still_capturing, "and is still capturing: the pointer went to {}", held.x);
+    assert!(gave_up, "a silent owner makes the hooks let go");
+    assert!(shown_again, "the pointer is shown again");
+    assert!(after.x > before.x, "and the mouse moves the pointer again: {} -> {}", before.x, after.x);
+}

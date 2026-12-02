@@ -131,7 +131,24 @@ jobs:
           fi
           # It got as far as creating its settings, so it really started.
           test -f "$RUNNER_TEMP/lanbridge-settings/settings.conf"
-          kill "$pid"
+          # Quit it the way a user does, and see that the process really
+          # goes: quitting must leave nothing running. The request is given
+          # 20 seconds in case this machine wants to ask permission for it.
+          if perl -e 'alarm 20; exec @ARGV' osascript -e 'tell application id "io.github.heuristichiker.lanbridge" to quit'; then
+            for _ in $(seq 1 20); do
+              kill -0 "$pid" 2>/dev/null || break
+              sleep 0.5
+            done
+            if kill -0 "$pid" 2>/dev/null; then
+              echo "still running 10 seconds after being asked to quit" >&2
+              kill -9 "$pid"
+              exit 1
+            fi
+            echo "quit, and the process is gone"
+          else
+            echo "::warning::this runner could not ask the app to quit, so the quit check was skipped"
+            kill "$pid"
+          fi
 
       # The in-app updater installs a build only if it satisfies the running
       # copy's "designated requirement". This runs the same test, with the

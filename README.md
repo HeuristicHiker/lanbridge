@@ -102,6 +102,19 @@ Keys are sent by position, so each machine types with its own keyboard
 layout. The Windows key acts as Command and Alt as Option, and the other way
 round.
 
+**Who has the keyboard and mouse.** The machine you are sitting at always
+comes first:
+
+- The machine being controlled keeps its own keyboard and mouse working the
+  whole time. Move its own mouse or trackpad and control goes straight back
+  to the other machine.
+- The controller's keyboard and mouse go to the other machine only once that
+  machine has confirmed it is acting on them. If it refuses, does not answer
+  or disconnects, they come back by themselves within about a second.
+- Ctrl+Alt+Shift+Esc always brings them back at once.
+- Quitting LanBridge on either machine ends all of it. Nothing it does
+  outlives the app, and it changes no setting on either machine.
+
 Text you copy on one machine can be pasted on the other.
 
 ### Sharing the clipboard

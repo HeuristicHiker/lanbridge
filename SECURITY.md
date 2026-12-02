@@ -89,7 +89,10 @@ machine.
   watching the screen edge, to recognise the two hotkeys, and passes them
   through untouched.
 - Captured keys are sent to the paired machine and nowhere else. Nothing is
-  logged or stored.
+  logged or stored. (Starting the app with `LANBRIDGE_TRACE` set in the
+  environment prints the control decisions it makes, for finding faults:
+  kinds of event with times, never which key, where the pointer is, or
+  anything from the clipboard, and never to disk.)
 - The controller's own pointer is hidden while it is on the other machine's
   screen, and comes back when control returns or the app ends, however it
   ends. On Windows this is a window of a few pixels under the pointer, all
@@ -103,6 +106,58 @@ machine.
   itself, so it works even if the rest of the app has stopped responding.
   Input also comes back by itself if the other machine stops answering for
   1.5 seconds.
+
+**Keeping both machines usable.** Sharing input means one machine's
+keyboard and mouse are, for a while, not its own. These rules bound that,
+and each holds whatever the other machine, the network or the rest of this
+app does.
+
+- **The machine being controlled is never blocked.** Nothing is hooked or
+  intercepted there. Replayed input is added beside its own keyboard and
+  mouse, which keep working throughout.
+- **Its own mouse wins.** While being controlled, the app notices the
+  pointer moving when it replayed nothing (by reading the pointer's
+  position, not by watching input), hands control back to the controller,
+  and lets go of every replayed key and button. It takes up to about a
+  second after the remote side stops moving, and a movement of 20 points.
+- **The controller sends nothing until it is told it is welcome.** Crossing
+  the edge asks the other machine to take input; that machine answers that
+  it has, or that it cannot (on a Mac without the Accessibility permission,
+  for example). With no answer in 0.7 seconds, or a refusal, the keyboard
+  and mouse stay with the controller and the window says why. Both
+  machines must run a build that has this rule; an older build never
+  answers, so control is declined.
+- **A disconnect ends control at once.** The moment the connection is gone
+  on either side, the controller's keyboard and mouse are its own again and
+  the controlled machine releases whatever was held. Nothing is queued for
+  later, and reconnecting does not resume control: the pointer has to be
+  pushed across the edge again.
+- **The hooks cannot outlive the logic.** The code that intercepts the
+  controller's input runs on its own thread. It lets go by itself if the
+  rest of the app has not told it "still here" for two seconds, so a stall
+  anywhere else cannot leave the keyboard and mouse captured.
+- **On macOS the intercept never makes the system wait.** macOS hands each
+  key press and click to the app and waits for it. The app's side of that
+  never waits for a lock or calls back into the window server beyond
+  detaching the pointer. If macOS switches the intercept off for slowness
+  three times within thirty seconds, it is left off and the window says so,
+  rather than switched back on to stall input again. It is not started at
+  all unless both permissions are granted at that moment.
+- **Quitting always ends the process.** The first thing done on quitting is
+  to give the keyboard, mouse and pointer back, without waiting for
+  anything. The orderly shutdown that follows is given three seconds, after
+  which the process exits regardless.
+- **No setting is changed on either machine**, and none is meant to be
+  changed by accident. A held Shift, Ctrl, Alt or Windows key repeats many
+  times a second on Windows; it is sent as one press, because macOS and
+  Windows both read a run of quick modifier presses as a request to switch
+  on features such as Sticky Keys. Keys are replayed as ordinary key
+  presses; nothing is remapped and no keyboard preference is written.
+
+What this does not cover: the controlled machine cannot tell its own
+*keyboard* from replayed keys without watching all keyboard input, which it
+deliberately does not do, so typing on it does not take control back; only
+its mouse does. Its keyboard works all the same.
 
 **Clipboard.** While connected, each machine checks its clipboard a few
 times a second and sends what was newly copied to the other, which puts it

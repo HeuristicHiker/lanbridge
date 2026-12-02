@@ -15,15 +15,24 @@
 //!   them on, and the pointer is detached from the mouse and hidden.
 //!
 //! Events this process posts are marked and ignored by its own tap.
+//!
+//! An event tap sits in the path of every key press and click on the Mac:
+//! macOS hands each one to the callback and waits for it. So the callback
+//! here never waits for anything itself. It takes its state only if nobody
+//! else is using it, makes no calls back into the window server beyond the
+//! one that detaches the pointer, and if macOS switches the tap off for
+//! being slow more than a couple of times, the tap is left off rather than
+//! switched back on to stall the system again. See [`Health`].
 
 use std::ffi::{c_char, c_void, CStr, CString};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use lb_proto::{button, Edge};
 
-use crate::{keys, Backend, CaptureEvent, Carry, InputEvent, KeyAction, KeyFilter, Rect};
+use crate::{keys, now_ms, Backend, CaptureEvent, Carry, InputEvent, KeyAction, KeyFilter, Pulse, Rect};
 
 type Ref = *mut c_void;
 
@@ -54,6 +63,7 @@ type TapCallback = unsafe extern "C" fn(proxy: Ref, kind: u32, event: Ref, user:
 extern "C" {
     fn CGEventTapCreate(tap: u32, place: u32, options: u32, mask: u64, callback: TapCallback, user: *mut c_void) -> Ref;
     fn CGEventTapEnable(tap: Ref, enable: bool);
+    fn CGEventCreate(source: Ref) -> Ref;
     fn CGEventGetLocation(event: Ref) -> CGPoint;
     fn CGEventGetIntegerValueField(event: Ref, field: u32) -> i64;
     fn CGEventSetIntegerValueField(event: Ref, field: u32, value: i64);
@@ -248,17 +258,82 @@ struct Tap {
     buttons_down: u8,
     wheel_x: Carry,
     wheel_y: Carry,
-    /// Set while this process has the pointer hidden. macOS counts hides and
-    /// shows, so each hide must be undone exactly once.
-    pointer_hidden: bool,
-    /// The tap's Mach port, for switching it back on if macOS turns it off.
-    port: Ref,
+    /// Tells the pointer thread to hide (true) or show (false) the pointer.
+    pointer: mpsc::Sender<bool>,
+    pulse: Pulse,
 }
 
-// SAFETY: the raw pointer is a Mach port reference that is only ever passed
-// to thread-safe CoreGraphics calls; all other state is guarded by the mutex
-// this value lives in.
-unsafe impl Send for Tap {}
+/// What the tap callback can reach without waiting for a lock.
+struct Health {
+    /// The tap's Mach port.
+    port: AtomicPtr<c_void>,
+    /// Whether the tap is meant to be switched on.
+    wanted: AtomicBool,
+    /// How many times macOS has switched the tap off for being slow, in the
+    /// current run of trouble.
+    timeouts: AtomicU32,
+    /// When it last did, in milliseconds since this process started.
+    last_timeout: AtomicU64,
+    /// Set once the tap has been given up on. It stays off from then on.
+    broken: AtomicBool,
+}
+
+/// macOS switching the tap off this many times in [`TROUBLE_WINDOW_MS`]
+/// means something is wrong that switching it back on will not fix: each
+/// round stalls every key and click on the Mac for about a second.
+const MAX_TIMEOUTS: u32 = 3;
+const TROUBLE_WINDOW_MS: u64 = 30_000;
+
+/// Everything the tap thread and its callback share.
+struct TapState {
+    tap: Mutex<Tap>,
+    health: Health,
+    /// A second handle on the pointer thread, for when `tap` is not free.
+    pointer: mpsc::Sender<bool>,
+}
+
+/// The port of the tap that currently exists, if any, for
+/// [`emergency_release`].
+static LIVE_TAP: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Gives the keyboard, mouse and pointer back to the Mac at once, without
+/// waiting for any lock or thread. For the moment the app is told to quit:
+/// whatever state the rest of it is in, input must not stay intercepted.
+pub fn emergency_release() {
+    let port = LIVE_TAP.load(Ordering::SeqCst);
+    // SAFETY: the port is only non-null while the tap thread that owns it
+    // is running; the other calls take plain values.
+    unsafe {
+        if !port.is_null() {
+            CGEventTapEnable(port, false);
+        }
+        CGAssociateMouseAndMouseCursorPosition(1);
+        CGDisplayShowCursor(CGMainDisplayID());
+    }
+}
+
+/// Hides and shows the pointer on request. These calls go to the window
+/// server and wait for its answer, so they are kept off the tap's thread,
+/// where the window server may itself be waiting for the tap.
+fn pointer_thread(orders: mpsc::Receiver<bool>) {
+    let mut hidden = false;
+    for hide in orders {
+        if hide && !hidden {
+            allow_hiding_in_background();
+            // SAFETY: takes a display id only.
+            hidden = unsafe { CGDisplayHideCursor(CGMainDisplayID()) } == 0;
+        } else if !hide && hidden {
+            // macOS counts hides and shows, so each hide is undone once.
+            // SAFETY: takes a display id only.
+            unsafe { CGDisplayShowCursor(CGMainDisplayID()) };
+            hidden = false;
+        }
+    }
+    if hidden {
+        // SAFETY: takes a display id only.
+        unsafe { CGDisplayShowCursor(CGMainDisplayID()) };
+    }
+}
 
 /// A reference that may be handed to another thread: only used with
 /// CoreFoundation and CoreGraphics calls that are documented as thread-safe.
@@ -268,27 +343,41 @@ unsafe impl Send for Shared {}
 
 /// Watches for the pointer crossing an edge and captures input.
 pub struct Capture {
-    state: Arc<Mutex<Tap>>,
+    state: Arc<TapState>,
     run_loop: Shared,
     join: Option<JoinHandle<()>>,
+    pulse: Pulse,
 }
 
 impl Capture {
     /// Creates the event tap, switched off. Fails if macOS refuses, which
     /// means the Accessibility permission has not been granted.
     pub fn start(sink: impl Fn(CaptureEvent) + Send + 'static) -> Result<Capture, String> {
-        let state = Arc::new(Mutex::new(Tap {
-            sink: Box::new(sink),
-            edge: None,
-            capturing: false,
-            keys: KeyFilter::default(),
-            modifiers_down: 0,
-            buttons_down: 0,
-            wheel_x: Carry::default(),
-            wheel_y: Carry::default(),
-            pointer_hidden: false,
-            port: std::ptr::null_mut(),
-        }));
+        let (pointer, orders) = mpsc::channel();
+        let pulse = Pulse::new();
+        thread::Builder::new().name("lanbridge-pointer".into()).spawn(move || pointer_thread(orders)).map_err(|e| e.to_string())?;
+        let state = Arc::new(TapState {
+            tap: Mutex::new(Tap {
+                sink: Box::new(sink),
+                edge: None,
+                capturing: false,
+                keys: KeyFilter::default(),
+                modifiers_down: 0,
+                buttons_down: 0,
+                wheel_x: Carry::default(),
+                wheel_y: Carry::default(),
+                pointer: pointer.clone(),
+                pulse: pulse.clone(),
+            }),
+            health: Health {
+                port: AtomicPtr::new(std::ptr::null_mut()),
+                wanted: AtomicBool::new(false),
+                timeouts: AtomicU32::new(0),
+                last_timeout: AtomicU64::new(0),
+                broken: AtomicBool::new(false),
+            },
+            pointer,
+        });
         let (ready, started) = mpsc::channel::<Result<Shared, String>>();
         let for_thread = state.clone();
         let join = thread::Builder::new()
@@ -296,26 +385,36 @@ impl Capture {
             .spawn(move || tap_thread(for_thread, ready))
             .map_err(|e| e.to_string())?;
         let run_loop = started.recv().map_err(|_| "the input thread did not start".to_string())??;
-        Ok(Capture { state, run_loop, join: Some(join) })
+        Ok(Capture { state, run_loop, join: Some(join), pulse })
+    }
+
+    /// Says the owner is alive. While capturing, the tap gives the keyboard
+    /// and mouse back by itself if this is not called for two seconds, so a
+    /// stalled app can never keep them. Call it several times a second.
+    pub fn heartbeat(&self) {
+        self.pulse.beat();
     }
 
     /// Watches `edge` for the pointer being pushed across it and enables the
     /// hotkeys, or with `None` switches the tap off.
     pub fn watch(&self, edge: Option<Edge>) {
-        let mut tap = self.state.lock().unwrap();
+        let health = &self.state.health;
+        let mut tap = self.state.tap.lock().unwrap();
         if edge.is_none() && tap.capturing {
             tap.end_capture(None);
         }
         tap.edge = edge;
+        let on = edge.is_some() && !health.broken.load(Ordering::SeqCst);
+        health.wanted.store(on, Ordering::SeqCst);
         // SAFETY: the port was created by this value's thread and stays
         // valid until that thread ends, which `drop` waits for.
-        unsafe { CGEventTapEnable(tap.port, edge.is_some()) };
+        unsafe { CGEventTapEnable(health.port.load(Ordering::SeqCst), on) };
     }
 
     /// Starts capturing now, as for the switch hotkey.
     pub fn grab(&self) {
-        let mut tap = self.state.lock().unwrap();
-        if tap.edge.is_some() && !tap.capturing {
+        let mut tap = self.state.tap.lock().unwrap();
+        if tap.edge.is_some() && !tap.capturing && !self.state.health.broken.load(Ordering::SeqCst) {
             tap.begin_capture();
         }
     }
@@ -323,7 +422,14 @@ impl Capture {
     /// Stops capturing. With a position, the pointer reappears that far
     /// along the watched edge; without, where it was when capturing began.
     pub fn release(&self, at: Option<u16>) {
-        self.state.lock().unwrap().end_capture(at);
+        self.state.tap.lock().unwrap().end_capture(at);
+    }
+
+    /// True once macOS has switched the tap off too often for it to be
+    /// switched on again. Nothing is intercepted from then on; the owner
+    /// should stop sharing input and say so.
+    pub fn is_broken(&self) -> bool {
+        self.state.health.broken.load(Ordering::SeqCst)
     }
 }
 
@@ -339,7 +445,7 @@ impl Drop for Capture {
     }
 }
 
-fn tap_thread(state: Arc<Mutex<Tap>>, ready: mpsc::Sender<Result<Shared, String>>) {
+fn tap_thread(state: Arc<TapState>, ready: mpsc::Sender<Result<Shared, String>>) {
     let mask: u64 = [
         LEFT_DOWN, LEFT_UP, RIGHT_DOWN, RIGHT_UP, MOUSE_MOVED, LEFT_DRAGGED, RIGHT_DRAGGED, KEY_DOWN, KEY_UP,
         FLAGS_CHANGED, SCROLL_WHEEL, OTHER_DOWN, OTHER_UP, OTHER_DRAGGED,
@@ -362,12 +468,14 @@ fn tap_thread(state: Arc<Mutex<Tap>>, ready: mpsc::Sender<Result<Shared, String>
     // on this thread, and released after the loop has ended.
     unsafe {
         CGEventTapEnable(port, false);
-        state.lock().unwrap().port = port;
+        state.health.port.store(port, Ordering::SeqCst);
+        LIVE_TAP.store(port, Ordering::SeqCst);
         let source = CFMachPortCreateRunLoopSource(std::ptr::null_mut(), port, 0);
         let run_loop = CFRunLoopGetCurrent();
         CFRunLoopAddSource(run_loop, source, kCFRunLoopCommonModes);
         let _ = ready.send(Ok(Shared(run_loop)));
         CFRunLoopRun();
+        LIVE_TAP.store(std::ptr::null_mut(), Ordering::SeqCst);
         CGEventTapEnable(port, false);
         CFRelease(source as *const c_void);
         CFRelease(port as *const c_void);
@@ -376,20 +484,40 @@ fn tap_thread(state: Arc<Mutex<Tap>>, ready: mpsc::Sender<Result<Shared, String>
 }
 
 unsafe extern "C" fn tap_callback(_proxy: Ref, kind: u32, event: Ref, user: *mut c_void) -> Ref {
-    // SAFETY: `user` is the pointer to the mutex given to CGEventTapCreate,
+    // SAFETY: `user` is the pointer to the state given to CGEventTapCreate,
     // kept alive by the tap thread for as long as the tap exists.
-    let state = unsafe { &*(user as *const Mutex<Tap>) };
-    let Ok(mut tap) = state.lock() else { return event };
+    let state = unsafe { &*(user as *const TapState) };
+    let health = &state.health;
 
     if kind == TAP_DISABLED_BY_TIMEOUT || kind == TAP_DISABLED_BY_USER_INPUT {
-        // macOS switches a tap off if a callback is slow. Switch it back on
-        // if it is meant to be on.
-        if tap.edge.is_some() {
+        if kind == TAP_DISABLED_BY_TIMEOUT {
+            // macOS waited too long for this tap and switched it off. Once
+            // can be a hiccup. Repeatedly means every key and click on the
+            // Mac is being held up, so the tap is left off for good.
+            let now = now_ms();
+            let before = health.last_timeout.swap(now, Ordering::SeqCst);
+            if now.saturating_sub(before) > TROUBLE_WINDOW_MS {
+                health.timeouts.store(0, Ordering::SeqCst);
+            }
+            if health.timeouts.fetch_add(1, Ordering::SeqCst) + 1 >= MAX_TIMEOUTS {
+                health.broken.store(true, Ordering::SeqCst);
+                health.wanted.store(false, Ordering::SeqCst);
+                // Hand the pointer back too, in case it was detached.
+                // SAFETY: takes a flag only.
+                unsafe { CGAssociateMouseAndMouseCursorPosition(1) };
+                let _ = state.pointer.send(false);
+                return event;
+            }
+        }
+        if health.wanted.load(Ordering::SeqCst) {
             // SAFETY: the port is valid while the tap thread runs.
-            unsafe { CGEventTapEnable(tap.port, true) };
+            unsafe { CGEventTapEnable(health.port.load(Ordering::SeqCst), true) };
         }
         return event;
     }
+    // Never wait here: if another thread is using the state, this event
+    // simply passes through untouched.
+    let Ok(mut tap) = state.tap.try_lock() else { return event };
     // SAFETY: `event` is a valid event for the duration of the callback.
     if unsafe { CGEventGetIntegerValueField(event, FIELD_USER_DATA) } == POSTED_BY_US {
         return event;
@@ -408,13 +536,11 @@ impl Tap {
         // mouse's motion goes to the other machine.
         // SAFETY: takes a flag only.
         unsafe { CGAssociateMouseAndMouseCursorPosition(0) };
+        // Capturing starts with a full two seconds on the clock.
+        self.pulse.beat();
         // And hide it, so it does not sit at the edge looking usable. macOS
         // shows it again by itself if this process ends.
-        if !self.pointer_hidden {
-            allow_hiding_in_background();
-            // SAFETY: takes a display id only.
-            self.pointer_hidden = unsafe { CGDisplayHideCursor(CGMainDisplayID()) } == 0;
-        }
+        let _ = self.pointer.send(true);
         let flags = self.modifiers_down_flags();
         let held = |flag: u64| flags & flag != 0;
         // All three held means the switch hotkey started this, and its key
@@ -445,12 +571,9 @@ impl Tap {
             // Reattaching after the move also cancels the short freeze macOS
             // applies to the mouse after a pointer warp.
             CGAssociateMouseAndMouseCursorPosition(1);
-            // Shown only after the move, so it does not flash where it was.
-            if self.pointer_hidden {
-                CGDisplayShowCursor(CGMainDisplayID());
-                self.pointer_hidden = false;
-            }
         }
+        // Shown only after the move, so it does not flash where it was.
+        let _ = self.pointer.send(false);
     }
 
     /// Returns true if the event must be swallowed.
@@ -458,6 +581,13 @@ impl Tap {
     /// # Safety
     /// `event` must be a valid event.
     unsafe fn on_event(&mut self, kind: u32, event: Ref) -> bool {
+        // The rest of the app has stopped saying it is alive: give the
+        // keyboard and mouse back, and let this event through.
+        if self.capturing && self.pulse.stopped() {
+            self.end_capture(None);
+            (self.sink)(CaptureEvent::GaveUp);
+            return false;
+        }
         match kind {
             MOUSE_MOVED | LEFT_DRAGGED | RIGHT_DRAGGED | OTHER_DRAGGED => {
                 // SAFETY: `event` is valid, per this function's contract.
@@ -686,6 +816,20 @@ fn mouse_button_number(which: u8) -> u32 {
 impl Backend for Injection {
     fn bounds(&self) -> Rect {
         desktop()
+    }
+
+    fn pointer(&self) -> Option<(f64, f64)> {
+        // SAFETY: an event made from nothing carries the pointer's current
+        // position; it is checked, read and released here.
+        unsafe {
+            let event = CGEventCreate(std::ptr::null_mut());
+            if event.is_null() {
+                return None;
+            }
+            let at = CGEventGetLocation(event);
+            CFRelease(event as *const c_void);
+            Some((at.x, at.y))
+        }
     }
 
     fn scale(&self) -> f64 {

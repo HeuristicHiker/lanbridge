@@ -19,6 +19,12 @@ impl Capture {
     pub fn grab(&self) {}
 
     pub fn release(&self, _at: Option<u16>) {}
+
+    pub fn is_broken(&self) -> bool {
+        false
+    }
+
+    pub fn heartbeat(&self) {}
 }
 
 pub struct Injection;
@@ -46,6 +52,8 @@ impl Backend for Injection {
 
     fn key(&mut self, _usage: u16, _down: bool) {}
 }
+
+pub fn emergency_release() {}
 
 pub mod clipboard {
     pub fn change_count() -> u64 {

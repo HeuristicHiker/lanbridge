@@ -14,6 +14,23 @@
 //! * On both, copied text and images are sent to the other machine's
 //!   clipboard.
 //!
+//! # Who has the keyboard and mouse
+//!
+//! The rules below are what keep either machine usable whatever the other
+//! one, the network or this program does.
+//!
+//! * The machine being controlled is never blocked. Nothing is hooked
+//!   there; replayed input is added beside its own keyboard and mouse,
+//!   which work throughout. Moving its own mouse takes control back.
+//! * The controller's input goes to the other machine only once that
+//!   machine has said it is acting on it, and comes back by itself if that
+//!   machine refuses, does not answer, or disconnects.
+//! * The hooks that do the capturing let go by themselves if this thread
+//!   stops telling them it is alive.
+//! * Nothing here changes a setting on either machine. A held modifier is
+//!   sent as one press, so the other machine's shortcuts for accessibility
+//!   features are not set off by key repeat.
+//!
 //! Everything runs on one thread fed by a single queue, so there is exactly
 //! one place where the state can change. Reading and writing the clipboard
 //! itself is done by a second thread that reports back through that queue,
@@ -40,6 +57,14 @@ const CLIPBOARD_EVERY: Duration = Duration::from_millis(400);
 /// How often a failed attempt to start capturing is retried, for example
 /// after a permission is granted.
 const RETRY_EVERY: Duration = Duration::from_secs(2);
+/// How often the control thread looks around while input is being shared:
+/// for the other machine's confirmation, and for the local mouse moving.
+const WATCH_EVERY: Duration = Duration::from_millis(100);
+/// How long the controller waits for the other machine to confirm it is
+/// replaying input before taking the keyboard and mouse back.
+const CONFIRM_WITHIN: Duration = Duration::from_millis(700);
+/// How often the macOS permissions are looked at again.
+const PERMISSIONS_EVERY: Duration = Duration::from_secs(1);
 
 pub struct Core {
     net: Net,
@@ -104,6 +129,25 @@ impl Core {
     }
 }
 
+/// With `LANBRIDGE_TRACE` set in the environment, prints what the control
+/// thread decides, with a time, to standard error. For finding faults. It
+/// names kinds of event only: never which key, where the pointer is, or
+/// anything from the clipboard. Nothing is written to disk.
+fn trace(what: impl FnOnce() -> String) {
+    // The printing is done by its own thread, so that looking does not
+    // change the timing of what is being looked at.
+    static ON: std::sync::OnceLock<Option<(Instant, Mutex<mpsc::Sender<String>>)>> = std::sync::OnceLock::new();
+    let on = ON.get_or_init(|| {
+        std::env::var_os("LANBRIDGE_TRACE")?;
+        let (lines, queue) = mpsc::channel::<String>();
+        spawn("lanbridge-trace", move || queue.into_iter().for_each(|line| eprintln!("{line}")));
+        Some((Instant::now(), Mutex::new(lines)))
+    });
+    if let Some((start, lines)) = on {
+        let _ = lines.lock().unwrap().send(format!("{:>9.3} {}", start.elapsed().as_secs_f64(), what()));
+    }
+}
+
 fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> JoinHandle<()> {
     // A machine that cannot start a thread cannot run the app at all.
     thread::Builder::new().name(name.into()).spawn(f).expect("thread starts")
@@ -140,6 +184,16 @@ struct Bridge {
     mode: Mode,
     clip: Clip,
     last_error: Option<String>,
+    /// When the controller started sending input that the other machine has
+    /// not yet confirmed it is replaying.
+    unconfirmed: Option<Instant>,
+    /// Why control last came straight back, shown until it next works.
+    notice: Option<String>,
+    perms: permissions::Permissions,
+    perms_checked: Option<Instant>,
+    /// macOS switched off this machine's watch on the keyboard and mouse
+    /// for good. It is not started again until something changes.
+    capture_broken: bool,
 }
 
 /// Something that can be on the clipboard and is shared.
@@ -271,12 +325,22 @@ impl Bridge {
             mode: Mode::Idle,
             clip: Clip { seen: 0, synced: None, checked: None, next_id: 0, incoming: None, jobs, pending: 0 },
             last_error: None,
+            unconfirmed: None,
+            notice: None,
+            perms: permissions::check(),
+            perms_checked: None,
+            capture_broken: false,
         }
     }
 
     fn run(mut self, queue: mpsc::Receiver<Event>) {
         loop {
-            let first = match queue.recv_timeout(CLIPBOARD_EVERY) {
+            // The hooks give input back by themselves if this stops.
+            if let Some(capture) = &self.capture {
+                capture.heartbeat();
+            }
+            let wait = if self.mode == Mode::Idle { CLIPBOARD_EVERY } else { WATCH_EVERY };
+            let first = match queue.recv_timeout(wait) {
                 Ok(event) => Some(event),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -312,7 +376,11 @@ impl Bridge {
     }
 
     fn set_mode(&mut self, mode: Mode) {
+        trace(|| format!("mode {:?} -> {mode:?}", self.mode));
         self.mode = mode;
+        if mode != Mode::Controlling {
+            self.unconfirmed = None;
+        }
         if let Some(link) = &self.link {
             self.net.set_activity(
                 &link.id,
@@ -357,6 +425,8 @@ impl Bridge {
         self.end_mode(true);
         let connected_now = link.is_some() && self.link.as_ref().map(|l| &l.id) != link.as_ref().map(|l| &l.id);
         self.link = link;
+        self.notice = None;
+        self.capture_broken = false;
         if connected_now {
             // Only what is copied from now on is shared, not whatever
             // happened to be on the clipboard when the machines met.
@@ -369,7 +439,15 @@ impl Bridge {
     /// Makes the hooks match the current link: watching the shared edge if
     /// this machine is the controller, nothing at all otherwise.
     fn arm(&mut self) {
-        let watch = self.link.as_ref().filter(|l| l.local_controls).map(|l| l.peer_edge);
+        // On a Mac, watching the keyboard and mouse without both
+        // permissions half works at best, so it is not attempted.
+        let allowed = (!self.perms.required || (self.perms.accessibility && self.perms.input_monitoring)) && !self.capture_broken;
+        if !allowed && self.capture.is_some() {
+            self.end_mode(true);
+            // Dropping it removes the hooks altogether.
+            self.capture = None;
+        }
+        let watch = self.link.as_ref().filter(|l| l.local_controls && allowed).map(|l| l.peer_edge);
         if watch.is_some() && self.capture.is_none() {
             let events = Mutex::new(self.events.clone());
             match Capture::start(move |event| {
@@ -391,8 +469,11 @@ impl Bridge {
     /// Tells the UI why input sharing cannot work here, if it cannot.
     fn report_problems(&mut self) {
         let perms = permissions::check();
+        self.perms = perms;
         let error = if self.link.is_none() {
             None
+        } else if self.capture_broken {
+            Some("macOS kept switching off LanBridge's watch on the keyboard and mouse, so LanBridge has stopped watching them. Quit LanBridge and open it again to retry.".to_string())
         } else if perms.required && !perms.accessibility {
             Some("macOS has not granted LanBridge the Accessibility permission, so it cannot share the keyboard and mouse.".to_string())
         } else if perms.required && !perms.input_monitoring && self.link.as_ref().is_some_and(|l| l.local_controls) {
@@ -400,7 +481,7 @@ impl Bridge {
         } else if self.capture_failed.is_some() {
             Some("LanBridge could not start watching the keyboard and mouse on this machine.".to_string())
         } else {
-            None
+            self.notice.clone()
         };
         if error != self.last_error {
             self.last_error = error.clone();
@@ -409,6 +490,36 @@ impl Bridge {
     }
 
     fn housekeeping(&mut self) {
+        // The other machine never said it was replaying what is being sent.
+        if self.mode == Mode::Controlling && self.unconfirmed.is_some_and(|since| since.elapsed() >= CONFIRM_WITHIN) {
+            self.notice = Some(
+                "The other machine did not confirm it had taken the keyboard and mouse, so they stayed here. Check that both machines run the same build."
+                    .to_string(),
+            );
+            self.end_mode(true);
+            self.report_problems();
+        }
+        // Someone is using the mouse of the machine being controlled. The
+        // machine being sat at comes first.
+        if self.mode == Mode::Controlled && self.injector.moved_locally() {
+            let pos = self.injector.level_with_home();
+            self.send(Message::Return { pos });
+            self.end_mode(false);
+        }
+        if self.capture.as_ref().is_some_and(Capture::is_broken) {
+            self.capture_broken = true;
+            self.arm();
+        }
+        if self.perms_checked.is_none_or(|at| at.elapsed() >= PERMISSIONS_EVERY) {
+            self.perms_checked = Some(Instant::now());
+            let perms = permissions::check();
+            if perms != self.perms {
+                // A permission was granted or taken away.
+                self.perms = perms;
+                self.capture_broken = false;
+                self.arm();
+            }
+        }
         if self.capture_failed.is_some_and(|at| at.elapsed() >= RETRY_EVERY) {
             self.arm();
         } else if self.last_error.is_some() {
@@ -418,13 +529,23 @@ impl Bridge {
         self.share_clipboard();
     }
 
+    /// Whether this machine can replay another machine's input at all.
+    fn can_replay(&self) -> bool {
+        let perms = permissions::check();
+        !perms.required || perms.accessibility
+    }
+
     fn on_capture(&mut self, event: CaptureEvent) {
         let controller = self.link.as_ref().is_some_and(|l| l.local_controls);
+        if !matches!(event, CaptureEvent::Input(_)) {
+            trace(|| format!("hooks: {event:?} (mode {:?}, controller {controller})", self.mode));
+        }
         match event {
             CaptureEvent::Crossed { pos } => {
                 if controller && self.mode == Mode::Idle {
                     self.send(Message::Enter { pos, centre: false });
                     self.set_mode(Mode::Controlling);
+                    self.unconfirmed = Some(Instant::now());
                 } else if let Some(capture) = &self.capture {
                     // Capturing began for an arrangement that no longer holds.
                     capture.release(None);
@@ -447,11 +568,12 @@ impl Bridge {
                         capture.grab();
                         self.send(Message::Enter { pos: 0, centre: true });
                         self.set_mode(Mode::Controlling);
+                        self.unconfirmed = Some(Instant::now());
                     }
                 }
                 _ => {}
             },
-            CaptureEvent::PanicHotkey => {
+            CaptureEvent::PanicHotkey | CaptureEvent::GaveUp => {
                 // The hooks have already let go; this only catches up.
                 if self.mode == Mode::Controlling {
                     self.send(Message::Leave);
@@ -463,13 +585,38 @@ impl Bridge {
 
     fn on_peer(&mut self, from: &str, message: Message) {
         let Some(link) = self.link.clone().filter(|l| l.id == from) else { return };
+        match &message {
+            Message::Enter { centre, .. } => trace(|| format!("peer: Enter (centre {centre}, mode {:?})", self.mode)),
+            Message::Leave | Message::Return { .. } | Message::Entered => {
+                trace(|| format!("peer: {} (mode {:?})", format!("{message:?}").split(' ').next().unwrap_or_default(), self.mode))
+            }
+            _ => {}
+        }
         let input = match message {
             Message::Enter { pos, centre } => {
                 // Only the machine that is not the controller lets the
                 // other one drive it.
-                if !link.local_controls {
+                if link.local_controls {
+                    return;
+                }
+                if self.can_replay() {
                     self.injector.enter(link.peer_edge, pos, centre);
                     self.set_mode(Mode::Controlled);
+                    self.send(Message::Entered);
+                } else {
+                    // Nothing sent here would have any effect, so the
+                    // controller is told to keep its keyboard and mouse.
+                    self.send(Message::Return { pos });
+                    self.report_problems();
+                }
+                return;
+            }
+            Message::Entered => {
+                if self.mode == Mode::Controlling {
+                    self.unconfirmed = None;
+                    if self.notice.take().is_some() {
+                        self.report_problems();
+                    }
                 }
                 return;
             }
@@ -481,10 +628,20 @@ impl Bridge {
             }
             Message::Return { pos } => {
                 if self.mode == Mode::Controlling {
+                    // Coming back before the other machine ever confirmed
+                    // means it turned control down.
+                    let refused = self.unconfirmed.is_some();
                     if let Some(capture) = &self.capture {
                         capture.release(Some(pos));
                     }
                     self.set_mode(Mode::Idle);
+                    if refused {
+                        self.notice = Some(
+                            "The other machine could not take the keyboard and mouse, so they stayed here. If it is a Mac, check that LanBridge has the Accessibility permission there."
+                                .to_string(),
+                        );
+                        self.report_problems();
+                    }
                 }
                 return;
             }

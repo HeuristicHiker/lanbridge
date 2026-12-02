@@ -23,7 +23,7 @@ use std::thread::{self, JoinHandle};
 
 use lb_proto::{button, Edge};
 
-use crate::{keys, Backend, CaptureEvent, Carry, InputEvent, KeyAction, KeyFilter, Rect};
+use crate::{keys, Backend, CaptureEvent, Carry, InputEvent, KeyAction, KeyFilter, Pulse, Rect};
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -329,6 +329,7 @@ struct Hooks {
     mouse_hook: isize,
     key_hook: isize,
     hotkeys: bool,
+    pulse: Pulse,
 }
 
 thread_local! {
@@ -339,18 +340,28 @@ thread_local! {
 pub struct Capture {
     thread: u32,
     join: Option<JoinHandle<()>>,
+    pulse: Pulse,
 }
 
 impl Capture {
     /// Starts the hook thread with nothing hooked.
     pub fn start(sink: impl Fn(CaptureEvent) + Send + 'static) -> Result<Capture, String> {
         let (ready, started) = mpsc::channel();
+        let pulse = Pulse::new();
+        let for_thread = pulse.clone();
         let join = thread::Builder::new()
             .name("lanbridge-hooks".into())
-            .spawn(move || hook_thread(Box::new(sink), ready))
+            .spawn(move || hook_thread(Box::new(sink), for_thread, ready))
             .map_err(|e| e.to_string())?;
         let thread = started.recv().map_err(|_| "the input thread did not start".to_string())?;
-        Ok(Capture { thread, join: Some(join) })
+        Ok(Capture { thread, join: Some(join), pulse })
+    }
+
+    /// Says the owner is alive. While capturing, the hooks give the keyboard
+    /// and mouse back by themselves if this is not called for two seconds,
+    /// so a stalled app can never keep them. Call it several times a second.
+    pub fn heartbeat(&self) {
+        self.pulse.beat();
     }
 
     fn post(&self, message: u32, wparam: usize) {
@@ -376,7 +387,17 @@ impl Capture {
     pub fn release(&self, at: Option<u16>) {
         self.post(CMD_RELEASE, at.map_or(0, |pos| pos as usize + 1));
     }
+
+    /// Always false here: Windows removes a slow hook's turn rather than
+    /// switching the hook off in a way that has to be answered.
+    pub fn is_broken(&self) -> bool {
+        false
+    }
 }
+
+/// Nothing to do on Windows: its hooks belong to a thread of this process
+/// and are gone the moment the process is.
+pub fn emergency_release() {}
 
 impl Drop for Capture {
     fn drop(&mut self) {
@@ -387,7 +408,7 @@ impl Drop for Capture {
     }
 }
 
-fn hook_thread(sink: Box<dyn Fn(CaptureEvent)>, ready: mpsc::Sender<u32>) {
+fn hook_thread(sink: Box<dyn Fn(CaptureEvent)>, pulse: Pulse, ready: mpsc::Sender<u32>) {
     // SAFETY: an all-zero Msg is a valid value for the API to fill in.
     let mut msg: Msg = unsafe { std::mem::zeroed() };
     // SAFETY: `msg` is valid for writes. Peeking once makes Windows create
@@ -410,6 +431,7 @@ fn hook_thread(sink: Box<dyn Fn(CaptureEvent)>, ready: mpsc::Sender<u32>) {
             mouse_hook: 0,
             key_hook: 0,
             hotkeys: false,
+            pulse,
         });
     });
     // SAFETY: no arguments.
@@ -508,6 +530,8 @@ impl Hooks {
             }
         }
         self.hide_pointer();
+        // Capturing starts with a full two seconds on the clock.
+        self.pulse.beat();
         self.scale = pixels_per_point();
         self.carry_x.reset();
         self.carry_y.reset();
@@ -585,7 +609,21 @@ impl Hooks {
     }
 
     /// Returns true if the event must be swallowed.
+    /// True if capturing was just abandoned because the rest of the app has
+    /// stopped saying it is alive. The event in hand then stays local.
+    fn gave_up(&mut self) -> bool {
+        if !self.capturing || !self.pulse.stopped() {
+            return false;
+        }
+        self.end_capture(None);
+        (self.sink)(CaptureEvent::GaveUp);
+        true
+    }
+
     fn on_mouse(&mut self, message: usize, info: &MouseHookInfo) -> bool {
+        if self.gave_up() {
+            return false;
+        }
         if !self.capturing {
             let Some(edge) = self.edge else { return false };
             if message != WM_MOUSEMOVE {
@@ -644,6 +682,9 @@ impl Hooks {
 
     /// Returns true if the event must be swallowed.
     fn on_key(&mut self, message: usize, info: &KeyHookInfo) -> bool {
+        if self.gave_up() {
+            return false;
+        }
         let Some(usage) = keys::from_windows(info.scan_code, info.flags & LLKHF_EXTENDED != 0) else {
             // A key this table does not know stays with this machine.
             return false;
@@ -804,6 +845,12 @@ impl Backend for Injection {
 
     fn scale(&self) -> f64 {
         pixels_per_point()
+    }
+
+    fn pointer(&self) -> Option<(f64, f64)> {
+        let mut at = Point::default();
+        // SAFETY: `at` is valid for writes.
+        (unsafe { GetCursorPos(&mut at) } != 0).then_some((at.x as f64, at.y as f64))
     }
 
     fn pointer_to(&mut self, x: f64, y: f64, _dx: f64, _dy: f64) {

@@ -32,7 +32,7 @@ mod platform;
 use std::collections::BTreeSet;
 
 pub use lb_proto::Edge;
-pub use platform::{clipboard, init, Capture};
+pub use platform::{clipboard, emergency_release, init, Capture};
 
 /// One piece of keyboard or mouse input, in the units the wire uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +60,39 @@ pub enum CaptureEvent {
     SwitchHotkey,
     /// The panic hotkey was pressed. Capturing has already stopped.
     PanicHotkey,
+    /// Capturing stopped by itself, because whoever owns the [`Capture`]
+    /// stopped calling [`Capture::heartbeat`]. Input is local again.
+    GaveUp,
+}
+
+/// Milliseconds since this process first asked.
+pub(crate) fn now_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+/// How long capturing may go on without a heartbeat from its owner.
+const HEARTBEAT_WITHIN_MS: u64 = 2000;
+
+/// A dead man's handle for capturing. The keyboard and mouse hooks run on
+/// their own thread and would go on swallowing input even if the rest of
+/// the app had stopped. So the app must keep saying it is alive; when it
+/// stops, the hooks let go by themselves.
+#[derive(Clone)]
+pub(crate) struct Pulse(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl Pulse {
+    pub fn new() -> Self {
+        Pulse(std::sync::Arc::new(std::sync::atomic::AtomicU64::new(now_ms())))
+    }
+
+    pub fn beat(&self) {
+        self.0.store(now_ms(), std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn stopped(&self) -> bool {
+        now_ms().saturating_sub(self.0.load(std::sync::atomic::Ordering::SeqCst)) > HEARTBEAT_WITHIN_MS
+    }
 }
 
 /// A rectangle in the operating system's screen units: `right` and `bottom`
@@ -146,9 +179,11 @@ pub(crate) struct KeyFilter {
     mods: u8,
     /// Keys the other machine currently believes are down.
     sent_down: BTreeSet<u16>,
-    /// True from the moment a hotkey fires until its key is released, so key
-    /// repeat does not fire it again.
-    latched: bool,
+    /// The hotkey key that has fired and not yet been released, so that key
+    /// repeat does not fire it again. Only that key is held back: the other
+    /// hotkey still works, so nothing left over here can ever stand in the
+    /// way of the panic hotkey.
+    latched: Option<u16>,
 }
 
 impl KeyFilter {
@@ -157,13 +192,16 @@ impl KeyFilter {
     pub fn begin(&mut self, ctrl: bool, alt: bool, shift: bool, hotkey_key_down: bool) {
         self.mods = if ctrl { CTRL & 0x0f } else { 0 } | if alt { ALT & 0x0f } else { 0 } | if shift { SHIFT & 0x0f } else { 0 };
         self.sent_down.clear();
-        self.latched = hotkey_key_down;
+        // Capturing begun by a hotkey can only have been the switch hotkey.
+        self.latched = hotkey_key_down.then_some(SPACE);
     }
 
     /// Forgets what was sent, as when capturing stops: the other machine
-    /// releases everything itself.
+    /// releases everything itself. Also forgets a hotkey still held, whose
+    /// release may never be seen once the keyboard is no longer watched.
     pub fn end(&mut self) {
         self.sent_down.clear();
+        self.latched = None;
     }
 
     pub fn on_key(&mut self, usage: u16, down: bool, capturing: bool) -> KeyAction {
@@ -178,15 +216,14 @@ impl KeyFilter {
 
         if usage == SPACE || usage == ESCAPE {
             let chord = self.mods & CTRL != 0 && self.mods & ALT != 0 && self.mods & SHIFT != 0;
-            if !down && self.latched {
-                self.latched = false;
-                return KeyAction::Swallow;
-            }
-            if down && self.latched {
+            if self.latched == Some(usage) {
+                if !down {
+                    self.latched = None;
+                }
                 return KeyAction::Swallow;
             }
             if down && chord {
-                self.latched = true;
+                self.latched = Some(usage);
                 return if usage == SPACE { KeyAction::Switch } else { KeyAction::Panic };
             }
         }
@@ -195,7 +232,14 @@ impl KeyFilter {
             return KeyAction::Pass;
         }
         if down {
-            self.sent_down.insert(usage);
+            if !self.sent_down.insert(usage) && keys::is_modifier(usage) {
+                // Windows repeats a held Shift, Ctrl or Alt many times a
+                // second. To the other machine that would be the key being
+                // pressed over and over, and operating systems read a run
+                // of modifier presses as a request to switch on things like
+                // Sticky Keys. One hold is one press.
+                return KeyAction::Swallow;
+            }
             KeyAction::Forward
         } else if self.sent_down.remove(&usage) {
             KeyAction::Forward
@@ -217,6 +261,11 @@ pub trait Backend {
     fn button(&mut self, button: u8, down: bool, x: f64, y: f64);
     fn scroll(&mut self, dx: i16, dy: i16);
     fn key(&mut self, usage: u16, down: bool);
+    /// Where the pointer is right now, in the same units as `bounds`, if
+    /// the system can say.
+    fn pointer(&self) -> Option<(f64, f64)> {
+        None
+    }
 }
 
 /// Replays another machine's input on this one.
@@ -236,11 +285,23 @@ pub struct Injector<B: Backend = platform::Injection> {
     active: bool,
     keys: BTreeSet<u16>,
     buttons: BTreeSet<u8>,
+    /// When this side last moved the pointer on the controller's behalf.
+    moved_at: Option<std::time::Instant>,
+    /// Where the pointer was found once it had come to rest after that.
+    resting: Option<(f64, f64)>,
 }
 
 /// How far inside the edge the pointer appears, so a twitch does not send
 /// it straight back.
 const ENTRY_INSET: f64 = 2.0;
+
+/// How long after replaying motion the pointer is given to come to rest
+/// before its position is taken as settled.
+const SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// How far, in points, the pointer must then move by itself to mean that
+/// someone is using this machine's own mouse. More than a knocked desk.
+const LOCAL_MOVE_POINTS: f64 = 20.0;
 
 impl Injector<platform::Injection> {
     pub fn new() -> Self {
@@ -267,7 +328,41 @@ impl<B: Backend> Injector<B> {
             active: false,
             keys: BTreeSet::new(),
             buttons: BTreeSet::new(),
+            moved_at: None,
+            resting: None,
         }
+    }
+
+    /// True if the pointer has moved while nothing was being replayed:
+    /// someone is using this machine's own mouse or trackpad. The machine
+    /// being sat at comes first, so the caller then hands control back.
+    ///
+    /// Nothing is hooked to find this out. The pointer's position is read
+    /// once it has come to rest after the last replayed motion, and again
+    /// on later calls; if it differs and nothing was replayed in between,
+    /// it was moved here. Call this regularly while being controlled.
+    pub fn moved_locally(&mut self) -> bool {
+        if !self.active {
+            return false;
+        }
+        if self.moved_at.is_some_and(|at| at.elapsed() < SETTLE) {
+            self.resting = None;
+            return false;
+        }
+        let Some(now) = self.backend.pointer() else { return false };
+        match self.resting {
+            None => {
+                self.resting = Some(now);
+                false
+            }
+            Some((x, y)) => (now.0 - x).hypot(now.1 - y) > LOCAL_MOVE_POINTS * self.scale,
+        }
+    }
+
+    /// How far along the home edge the pointer is level with, for telling
+    /// the controller where to bring its own pointer back.
+    pub fn level_with_home(&self) -> u16 {
+        self.bounds.fraction_along(self.home, self.x, self.y)
     }
 
     pub fn is_active(&self) -> bool {
@@ -288,6 +383,8 @@ impl<B: Backend> Injector<B> {
         };
         self.active = true;
         self.backend.pointer_to(self.x, self.y, 0.0, 0.0);
+        self.moved_at = Some(std::time::Instant::now());
+        self.resting = None;
     }
 
     /// Replays one event. Returns where along the home edge the pointer was
@@ -307,6 +404,8 @@ impl<B: Backend> Injector<B> {
                 self.x = x.clamp(self.bounds.left, self.bounds.right - 1.0);
                 self.y = y.clamp(self.bounds.top, self.bounds.bottom - 1.0);
                 self.backend.pointer_to(self.x, self.y, dx, dy);
+                self.moved_at = Some(std::time::Instant::now());
+                self.resting = None;
             }
             InputEvent::MouseButton { button, down } => {
                 if down {
@@ -319,7 +418,12 @@ impl<B: Backend> Injector<B> {
             InputEvent::Scroll { dx, dy } => self.backend.scroll(dx, dy),
             InputEvent::Key { usage, down } => {
                 if down {
-                    self.keys.insert(usage);
+                    // A modifier that is already down stays down: pressing
+                    // it again and again is how accessibility features such
+                    // as Sticky Keys get switched on.
+                    if !self.keys.insert(usage) && keys::is_modifier(usage) {
+                        return None;
+                    }
                 } else if !self.keys.remove(&usage) {
                     return None;
                 }
@@ -432,6 +536,8 @@ mod tests {
     struct Fake {
         log: Rc<RefCell<Vec<Did>>>,
         scale: f64,
+        /// Where the test says the real pointer is.
+        pointer: Rc<std::cell::Cell<Option<(f64, f64)>>>,
     }
 
     impl Backend for Fake {
@@ -453,11 +559,108 @@ mod tests {
         fn key(&mut self, usage: u16, down: bool) {
             self.log.borrow_mut().push(Did::Key(usage, down));
         }
+        fn pointer(&self) -> Option<(f64, f64)> {
+            self.pointer.get()
+        }
     }
 
     fn injector(scale: f64) -> (Injector<Fake>, Rc<RefCell<Vec<Did>>>) {
         let log = Rc::new(RefCell::new(Vec::new()));
-        (Injector::with_backend(Fake { log: log.clone(), scale }), log)
+        (Injector::with_backend(Fake { log: log.clone(), scale, pointer: Rc::default() }), log)
+    }
+
+    #[test]
+    fn the_local_mouse_is_noticed_only_when_nothing_was_replayed() {
+        let pointer = Rc::new(std::cell::Cell::new(Some((2.0, 250.0))));
+        let mut inj = Injector::with_backend(Fake { log: Rc::default(), scale: 2.0, pointer: pointer.clone() });
+        assert!(!inj.moved_locally(), "not being controlled");
+
+        inj.enter(Edge::Left, 32768, false);
+        // Straight after replayed motion the pointer may still be on its way.
+        pointer.set(Some((900.0, 400.0)));
+        assert!(!inj.moved_locally());
+        std::thread::sleep(SETTLE + std::time::Duration::from_millis(30));
+        // Wherever it came to rest is the starting point, not a movement.
+        assert!(!inj.moved_locally());
+        assert!(!inj.moved_locally());
+        // A small knock is not someone taking over: under 20 points at 2x.
+        pointer.set(Some((925.0, 400.0)));
+        assert!(!inj.moved_locally());
+        // Someone moved this machine's own mouse.
+        pointer.set(Some((900.0, 300.0)));
+        assert!(inj.moved_locally());
+
+        // Replayed motion starts the wait again.
+        inj.handle(mv(5, 0));
+        assert!(!inj.moved_locally());
+        assert_eq!(inj.level_with_home(), 32768);
+
+        inj.release_all();
+        assert!(!inj.moved_locally(), "control has ended");
+    }
+
+    #[test]
+    fn nothing_left_over_can_block_the_panic_hotkey() {
+        const LCTRL: u16 = 0xE0;
+        const LSHIFT: u16 = 0xE1;
+        const LALT: u16 = 0xE2;
+        // Capturing was started by the switch hotkey, and the release of
+        // its key was never seen.
+        let mut f = KeyFilter::default();
+        f.begin(true, true, true, true);
+        assert_eq!(f.on_key(ESCAPE, true, true), KeyAction::Panic, "panic works with Space still latched");
+
+        // After a panic the keyboard stops being watched before Escape is
+        // let go. The next round starts clean.
+        f.end();
+        for modifier in [LCTRL, LALT, LSHIFT] {
+            f.on_key(modifier, true, true);
+        }
+        assert_eq!(f.on_key(ESCAPE, true, true), KeyAction::Panic, "and works again the next time");
+        assert_eq!(f.on_key(ESCAPE, true, true), KeyAction::Swallow, "but does not repeat while held");
+        assert_eq!(f.on_key(ESCAPE, false, true), KeyAction::Swallow);
+        assert_eq!(f.on_key(ESCAPE, true, true), KeyAction::Panic);
+    }
+
+    #[test]
+    fn a_held_modifier_is_replayed_as_one_press() {
+        const SHIFT: u16 = 0xE1;
+        const A: u16 = 0x04;
+        let (mut inj, log) = injector(1.0);
+        inj.enter(Edge::Left, 0, false);
+        log.borrow_mut().clear();
+        for _ in 0..5 {
+            inj.handle(InputEvent::Key { usage: SHIFT, down: true });
+        }
+        // An ordinary key repeating is typing, and is kept.
+        for _ in 0..3 {
+            inj.handle(InputEvent::Key { usage: A, down: true });
+        }
+        inj.handle(InputEvent::Key { usage: SHIFT, down: false });
+        assert_eq!(
+            *log.borrow(),
+            [Did::Key(SHIFT, true), Did::Key(A, true), Did::Key(A, true), Did::Key(A, true), Did::Key(SHIFT, false)]
+        );
+
+        let mut filter = KeyFilter::default();
+        assert_eq!(filter.on_key(SHIFT, true, true), KeyAction::Forward);
+        assert_eq!(filter.on_key(SHIFT, true, true), KeyAction::Swallow, "the repeat is not sent");
+        assert_eq!(filter.on_key(A, true, true), KeyAction::Forward);
+        assert_eq!(filter.on_key(A, true, true), KeyAction::Forward, "key repeat");
+        assert_eq!(filter.on_key(SHIFT, false, true), KeyAction::Forward);
+        assert_eq!(filter.on_key(SHIFT, true, true), KeyAction::Forward, "a new press");
+    }
+
+    #[test]
+    fn capturing_lets_go_when_its_owner_falls_silent() {
+        let pulse = Pulse::new();
+        assert!(!pulse.stopped());
+        // As if the last heartbeat were long ago.
+        pulse.0.store(0, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(pulse.stopped(), now_ms() > HEARTBEAT_WITHIN_MS);
+        pulse.beat();
+        assert!(!pulse.stopped());
     }
 
     fn mv(dx: i16, dy: i16) -> InputEvent {

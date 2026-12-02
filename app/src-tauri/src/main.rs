@@ -233,6 +233,15 @@ fn main() {
 
     app.run(|handle, event| {
         if let RunEvent::Exit = event {
+            // First, without waiting on anything: whatever else happens,
+            // the keyboard and mouse are this machine's again.
+            lb_input::emergency_release();
+            // Then a limit on the orderly shutdown below. Quitting must
+            // leave no process behind, even if something in it is stuck.
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                std::process::exit(0);
+            });
             // Hands back any captured input and removes every hook before
             // the process ends.
             if let Some(app) = handle.try_state::<App>() {

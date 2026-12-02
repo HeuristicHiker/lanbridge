@@ -322,6 +322,12 @@ pub enum Message {
     /// so the receiving machine's own layout decides what it types. A second
     /// `down` without an `up` is a key repeat.
     Key { usage: u16, down: bool },
+    /// Sent by the controlled machine in answer to [`Message::Enter`]: it is
+    /// now replaying the controller's input. A controller that does not hear
+    /// this promptly takes its keyboard and mouse back, so they are never
+    /// left pointing at a machine that is not acting on them. A machine that
+    /// cannot replay input answers with [`Message::Return`] instead.
+    Entered,
 
     /// Clipboard text of `len` bytes follows in [`Message::ClipChunk`]s
     /// carrying the same `id`.
@@ -344,6 +350,7 @@ const T_MOUSE_MOVE: u8 = 0x13;
 const T_MOUSE_BUTTON: u8 = 0x14;
 const T_SCROLL: u8 = 0x15;
 const T_KEY: u8 = 0x16;
+const T_ENTERED: u8 = 0x17;
 const T_CLIP_START: u8 = 0x20;
 const T_CLIP_CHUNK: u8 = 0x21;
 const T_CLIP_IMAGE: u8 = 0x22;
@@ -400,6 +407,7 @@ impl Message {
                 out.extend_from_slice(&usage.to_be_bytes());
                 out.push(*down as u8);
             }
+            Message::Entered => out.push(T_ENTERED),
             Message::ClipStart { id, len } => {
                 out.push(T_CLIP_START);
                 out.extend_from_slice(&id.to_be_bytes());
@@ -434,6 +442,7 @@ impl Message {
             T_MOUSE_BUTTON => Ok(Message::MouseButton { button: r.u8()?, down: r.u8()? != 0 }),
             T_SCROLL => Ok(Message::Scroll { dx: r.u16()? as i16, dy: r.u16()? as i16 }),
             T_KEY => Ok(Message::Key { usage: r.u16()?, down: r.u8()? != 0 }),
+            T_ENTERED => Ok(Message::Entered),
             T_CLIP_START => Ok(Message::ClipStart { id: r.u32()?, len: r.u32()? }),
             T_CLIP_CHUNK => Ok(Message::ClipChunk { id: r.u32()?, data: r.rest.to_vec() }),
             T_CLIP_IMAGE => Ok(Message::ClipImage { id: r.u32()?, len: r.u32()? }),
@@ -571,6 +580,7 @@ mod tests {
             Message::MouseButton { button: button::FORWARD, down: true },
             Message::Scroll { dx: -120, dy: 240 },
             Message::Key { usage: 0xE3, down: false },
+            Message::Entered,
             Message::ClipStart { id: 7, len: 70000 },
             Message::ClipChunk { id: 7, data: "h\u{e9}llo".as_bytes().to_vec() },
             Message::ClipChunk { id: 8, data: Vec::new() },
