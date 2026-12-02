@@ -275,6 +275,29 @@ same reason.
 
 The code is generated from the operating system's random source.
 
+**Unpairing and remembered devices.** There are two ways to end a pairing,
+and they differ in what they do to trust.
+
+- **Unpair** stops the two machines connecting, at once and on both: the
+  machine where it is pressed tells the other, which unpairs too, and
+  neither dials the other again. A machine that was switched off at the
+  time is told the next time it tries to connect, and is not let in. Each
+  machine keeps the other's key and shows it as *remembered*.
+- **Pair** on a remembered device pairs the two again without a code. The
+  machine where it is pressed connects and says, as its very first message,
+  that its user asked for this; the other machine lets a remembered device
+  in on that message and no other. So an unpaired machine never reconnects
+  by itself, but a person at either machine can reconnect them with one
+  click.
+- **Forget** deletes the other machine's key. From then on it is a stranger:
+  it cannot connect, and pairing needs a code again.
+
+What follows from that: **unpairing is a switch, not a revocation.** A
+remembered device is trusted exactly as before, and whoever can use either
+machine can pair them again without the code. That is the point of
+remembering. If you no longer trust a machine, or the person who has it,
+use **Forget** on the machine you keep.
+
 Code: [`crates/lb-net/src/pairing.rs`](crates/lb-net/src/pairing.rs).
 
 ## 5. Sessions
@@ -323,7 +346,7 @@ on macOS). Nothing machine-specific is in this repository.
 | File | Contents | Sensitive? |
 |---|---|---|
 | `identity.key` | This device's private and public key | **Yes.** Not encrypted. Readable by you (and by anything running as you). On macOS it is created with owner-only permissions; on Windows it relies on your profile folder's permissions. |
-| `settings.conf` | Listening port; for each paired device its public key, name and last address | Low. Public keys are not secret. |
+| `settings.conf` | Listening port; for each paired or remembered device its public key, name, last address and whether it is paired now | Low. Public keys are not secret. |
 | `lanbridge.lock` | Empty. Held open while the app runs so a second copy does not start | No |
 
 The web view also keeps a cache folder
@@ -331,8 +354,8 @@ The web view also keeps a cache folder
 keys.
 
 Someone who copies `identity.key` can impersonate this device to the devices
-it is paired with. If you think that has happened: choose **Unpair** on the
-other machine, delete `identity.key` here, and pair again.
+it is paired with or remembered by. If you think that has happened: choose
+**Forget** on the other machine, delete `identity.key` here, and pair again.
 
 ## 8. Process and privileges
 
@@ -361,9 +384,10 @@ The interface is plain HTML, CSS and JavaScript shown in the system web view
   network, including fonts.
 - The content security policy allows scripts, styles and fonts from the app
   itself only: no inline scripts, no `eval`, no remote origins.
-- The page can call fifteen commands in the app (read state, start or
-  cancel pairing, pair, connect, unpair, set role, set the screen
-  arrangement, four for updates, and three for the macOS permission screen)
+- The page can call eighteen commands in the app (read state, start or
+  cancel pairing, pair, connect, unpair, pair again, forget, set role, set
+  the screen arrangement, five for updates, and three for the macOS
+  permission screen)
   and subscribe to the state updates the app pushes.
   Everything else in Tauri's built-in API is switched off, and the page has
   no file, shell or general network access.

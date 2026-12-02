@@ -16,6 +16,7 @@
 //! role_counter=3
 //! peer_edge=right
 //! layout_counter=1
+//! linked=true
 //! ```
 //!
 //! A value runs to the end of its line, so it may contain `=` or `#`. Lines
@@ -74,6 +75,9 @@ pub(crate) struct PeerConfig {
     /// The side of this machine's screen that the peer's screen touches.
     pub peer_edge: Edge,
     pub layout_counter: u64,
+    /// False once either user has unpaired. The device is still remembered,
+    /// key and all, but nothing connects until a user pairs again.
+    pub linked: bool,
 }
 
 impl Default for PeerConfig {
@@ -87,6 +91,7 @@ impl Default for PeerConfig {
             role_counter: 0,
             peer_edge: Edge::Right,
             layout_counter: 0,
+            linked: true,
         }
     }
 }
@@ -137,6 +142,9 @@ impl Config {
                 (Some(peer), "role_counter") => peer.role_counter = value.parse().unwrap_or(0),
                 (Some(peer), "peer_edge") => peer.peer_edge = Edge::parse(value).unwrap_or(Edge::Right),
                 (Some(peer), "layout_counter") => peer.layout_counter = value.parse().unwrap_or(0),
+                // Files written before devices could be remembered have no
+                // such line: those devices are paired.
+                (Some(peer), "linked") => peer.linked = value != "false",
                 _ => {}
             }
         }
@@ -161,6 +169,7 @@ impl Config {
             out.push_str(&format!("role_counter={}\n", peer.role_counter));
             out.push_str(&format!("peer_edge={}\n", peer.peer_edge.as_str()));
             out.push_str(&format!("layout_counter={}\n", peer.layout_counter));
+            out.push_str(&format!("linked={}\n", peer.linked));
         }
         out
     }
@@ -184,6 +193,7 @@ mod tests {
                     role_counter: 7,
                     peer_edge: Edge::Top,
                     layout_counter: 4,
+                    linked: false,
                 },
                 PeerConfig { public_key: "cd".repeat(32), name: "Other".into(), os: "windows".into(), ..PeerConfig::default() },
             ],

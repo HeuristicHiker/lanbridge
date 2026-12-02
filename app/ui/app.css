@@ -556,6 +556,13 @@ footer {
   gap: 12px;
 }
 
+.row-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+}
+
 .update-actions {
   display: flex;
   flex: none;

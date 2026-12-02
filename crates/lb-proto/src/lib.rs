@@ -297,6 +297,15 @@ pub enum Message {
     Bye,
     /// A user rearranged the screens on the sending machine.
     Layout(LayoutClaim),
+    /// The first message from a device whose user has just asked to pair
+    /// again with a device that remembers it. Without it, a device that has
+    /// been unpaired does not let a remembered device back in.
+    Link,
+    /// The sender has unpaired: the receiver unpairs too, and both stop
+    /// connecting. Each still remembers the other, so pairing again needs no
+    /// code. Also the answer to a connection from a device that was unpaired
+    /// while it was away.
+    Unlink,
 
     /// The controller's pointer has crossed onto the receiver's screen.
     /// `pos` is how far along the shared edge it crossed, as a fraction of
@@ -343,6 +352,8 @@ const T_PONG: u8 = 0x02;
 const T_ROLE: u8 = 0x03;
 const T_BYE: u8 = 0x04;
 const T_LAYOUT: u8 = 0x05;
+const T_LINK: u8 = 0x06;
+const T_UNLINK: u8 = 0x07;
 const T_ENTER: u8 = 0x10;
 const T_LEAVE: u8 = 0x11;
 const T_RETURN: u8 = 0x12;
@@ -377,6 +388,8 @@ impl Message {
                 out.extend_from_slice(&claim.counter.to_be_bytes());
                 out.push(claim.peer_edge.to_byte());
             }
+            Message::Link => out.push(T_LINK),
+            Message::Unlink => out.push(T_UNLINK),
             Message::Enter { pos, centre } => {
                 out.push(T_ENTER);
                 out.extend_from_slice(&pos.to_be_bytes());
@@ -435,6 +448,8 @@ impl Message {
             T_ROLE => Ok(Message::Role(RoleClaim { counter: r.u64()?, sender_controls: r.u8()? != 0 })),
             T_BYE => Ok(Message::Bye),
             T_LAYOUT => Ok(Message::Layout(LayoutClaim { counter: r.u64()?, peer_edge: Edge::from_byte(r.u8()?)? })),
+            T_LINK => Ok(Message::Link),
+            T_UNLINK => Ok(Message::Unlink),
             T_ENTER => Ok(Message::Enter { pos: r.u16()?, centre: r.u8()? != 0 }),
             T_LEAVE => Ok(Message::Leave),
             T_RETURN => Ok(Message::Return { pos: r.u16()? }),
@@ -581,6 +596,8 @@ mod tests {
             Message::Scroll { dx: -120, dy: 240 },
             Message::Key { usage: 0xE3, down: false },
             Message::Entered,
+            Message::Link,
+            Message::Unlink,
             Message::ClipStart { id: 7, len: 70000 },
             Message::ClipChunk { id: 7, data: "h\u{e9}llo".as_bytes().to_vec() },
             Message::ClipChunk { id: 8, data: Vec::new() },

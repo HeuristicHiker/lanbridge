@@ -176,18 +176,88 @@ fn paired_devices_reconnect_after_a_restart_without_pairing_again() {
     cleanup([a, b]);
 }
 
+fn remembered(snap: &Snapshot) -> bool {
+    snap.peers.len() == 1 && snap.peers[0].paired && !snap.peers[0].linked && snap.peers[0].status != "connected"
+}
+
 #[test]
-fn an_unpaired_device_is_refused_and_told_why() {
+fn unpairing_on_one_device_unpairs_both_and_both_remember() {
+    let (a, b) = paired_pair();
+    let b_on_a = a.net.snapshot().peers[0].id.clone();
+    let a_on_b = b.net.snapshot().peers[0].id.clone();
+
+    // No confirmation, no waiting: one call, and both sides let go.
+    b.net.unpair(&a_on_b);
+    assert!(remembered(&b.net.snapshot()), "the device that unpaired is unpaired at once");
+    a.until("a unpairs too", remembered);
+
+    // Neither tries to come back by itself.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(remembered(&a.net.snapshot()) && remembered(&b.net.snapshot()));
+
+    // Either side can pair again with one call and no code, here the one
+    // that did not unpair. (With discovery off in these tests, `a` is the
+    // one that knows the other's address.)
+    assert!(a.net.pair_again(&b_on_a));
+    let on_a = a.until("a is paired again", connected);
+    let on_b = b.until("b is paired again", connected);
+    assert!(on_a.peers[0].linked && on_b.peers[0].linked);
+    assert!(!b.net.pair_again("not a device"));
+
+    // And unpairing from the other side works the same.
+    a.net.unpair(&b_on_a);
+    b.until("b unpairs when a does", remembered);
+    assert!(remembered(&a.net.snapshot()));
+
+    cleanup([a, b]);
+}
+
+#[test]
+fn a_device_unpaired_while_away_finds_out_when_it_returns() {
     let (a, b) = paired_pair();
     let a_on_b = b.net.snapshot().peers[0].id.clone();
 
+    // `a` is closed, so it cannot be told.
+    let a_dir = a.stop();
+    b.until("b notices a is gone", |s| s.peers[0].status != "connected");
     b.net.unpair(&a_on_b);
-    assert!(b.net.snapshot().peers.is_empty());
 
-    // `a` still has `b` on file and keeps trying; `b` hangs up on it.
+    // `a` comes back still believing it is paired, and dials.
+    let a = Device::start_in(a_dir);
+    a.until("a learns it was unpaired", remembered);
+    assert!(remembered(&b.net.snapshot()), "and b did not let it back in");
+
+    // The settings on disk agree, so it stays that way after a restart.
+    let a_dir = a.stop();
+    let a = Device::start_in(a_dir);
+    assert!(remembered(&a.net.snapshot()));
+
+    cleanup([a, b]);
+}
+
+#[test]
+fn a_forgotten_device_needs_a_code_again() {
+    let (a, b) = paired_pair();
+    let a_on_b = b.net.snapshot().peers[0].id.clone();
+    let b_on_a = a.net.snapshot().peers[0].id.clone();
+
+    // `b` forgets `a` altogether. `a` is told to unpair, so it stops trying,
+    // but it still remembers `b`.
+    b.net.forget(&a_on_b);
+    assert!(b.net.snapshot().peers.is_empty());
+    a.until("a unpairs", remembered);
+
+    // Pairing again from `a` without a code is turned down, and says so.
+    assert!(a.net.pair_again(&b_on_a));
     let on_a = a.until("a sees the refusal", |s| s.peers[0].error.is_some());
     assert_ne!(on_a.peers[0].status, "connected");
     assert!(b.net.snapshot().peers.is_empty());
+
+    // With a code it works as it did the first time.
+    b.net.start_pairing();
+    a.net.pair_with(&b.addr(), &b.code()).unwrap();
+    a.until("a connected", connected);
+    b.until("b connected", connected);
 
     cleanup([a, b]);
 }

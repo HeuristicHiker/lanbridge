@@ -4,7 +4,7 @@
 //
 // Serve the `app` folder with any static file server and open
 // /ui/index.html?scene=NAME, where NAME is one of: empty, found, pairing,
-// searching, linked, controlling, blocked, refused, permissions.
+// searching, linked, remembered, controlling, blocked, refused, permissions.
 
 const mac = {
   id: 'b1'.repeat(32),
@@ -12,6 +12,7 @@ const mac = {
   name: 'Studio-Mac',
   os: 'macos',
   paired: true,
+  linked: true,
   status: 'connected',
   address: '192.168.1.42',
   latencyMs: 1,
@@ -36,7 +37,7 @@ const base = {
   peers: [],
 };
 
-const unpaired = { ...mac, paired: false, status: 'available', address: '192.168.1.42:50911', latencyMs: null };
+const unpaired = { ...mac, paired: false, linked: false, status: 'available', address: '192.168.1.42:50911', latencyMs: null };
 
 const scenes = {
   empty: () => base,
@@ -52,6 +53,13 @@ const scenes = {
     peers: [{ ...mac, status: 'searching', latencyMs: null, address: '192.168.1.42:50911' }],
   }),
   linked: () => ({ ...base, peers: [mac] }),
+  remembered: () => ({
+    ...base,
+    peers: [
+      { ...mac, linked: false, status: 'available', latencyMs: null, address: '192.168.1.42:50911' },
+      { ...mac, id: 'cd'.repeat(32), name: 'Old-Laptop', os: 'windows', linked: false, status: 'away', latencyMs: null, address: null },
+    ],
+  }),
   controlling: () => ({ ...base, peers: [{ ...mac, activity: 'controlling', peerEdge: 'left' }] }),
   blocked: () => ({
     ...base,
@@ -120,6 +128,18 @@ async function invoke(command, args = {}) {
       await new Promise((r) => setTimeout(r, 600));
       return 'C:\\Users\\you\\Downloads\\lanbridge-windows-x64-abc1234.exe';
     case 'unpair':
+      return change({
+        ...state,
+        peers: state.peers.map((p) =>
+          p.id === args.id ? { ...p, linked: false, status: 'available', latencyMs: null, activity: 'idle' } : p,
+        ),
+      });
+    case 'pair_again':
+      return change({
+        ...state,
+        peers: state.peers.map((p) => (p.id === args.id ? { ...p, linked: true, status: 'connected', latencyMs: 1 } : p)),
+      });
+    case 'forget':
       return change({ ...state, peers: state.peers.filter((p) => p.id !== args.id) });
     case 'pair_with':
       throw 'the code did not match, or pairing is not open on the other device';

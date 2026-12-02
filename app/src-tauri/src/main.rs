@@ -71,9 +71,24 @@ async fn connect_to(app: State<'_, App>, address: String) -> Result<(), String> 
     off_ui_thread(move || net.connect_to(&address)).await
 }
 
+/// Unpairs both machines at once. Each still remembers the other.
 #[tauri::command]
 fn unpair(app: State<'_, App>, id: String) -> Result<(), String> {
     app.net()?.unpair(&id);
+    Ok(())
+}
+
+/// Pairs again with a remembered device, with no code.
+#[tauri::command]
+fn pair_again(app: State<'_, App>, id: String) -> Result<(), String> {
+    app.net()?.pair_again(&id);
+    Ok(())
+}
+
+/// Deletes a remembered device's key.
+#[tauri::command]
+fn forget(app: State<'_, App>, id: String) -> Result<(), String> {
+    app.net()?.forget(&id);
     Ok(())
 }
 
@@ -216,6 +231,8 @@ fn main() {
             cancel_pairing,
             pair_with,
             unpair,
+            pair_again,
+            forget,
             connect_to,
             set_role,
             set_layout,

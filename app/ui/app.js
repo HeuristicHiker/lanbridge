@@ -18,7 +18,6 @@ const ui = {
   address: '',
   busy: false,
   formError: null,
-  confirmingUnpair: null,
   /** True while the other machine's box is being dragged in the layout pane. */
   dragging: false,
   /** The arrangement just chosen, shown until the app confirms it. */
@@ -36,7 +35,12 @@ const api = {
   cancelPairing: () => invoke('cancel_pairing'),
   /** `target` is a discovered device's id or an `address:port`. */
   pairWith: (target, code) => invoke('pair_with', { target, code }),
+  /** Unpairs both machines at once. The device stays remembered. */
   unpair: (id) => invoke('unpair', { id }),
+  /** Pairs again with a remembered device; no code is needed. */
+  pairAgain: (id) => invoke('pair_again', { id }),
+  /** Deletes a device's key, so it needs a code to pair again. */
+  forget: (id) => invoke('forget', { id }),
   connectTo: (address) => invoke('connect_to', { address }),
   setRole: (id, localControls) => invoke('set_role', { id, localControls }),
   /** `peerEdge`: the side of this screen the other machine sits on. */
@@ -125,21 +129,6 @@ async function submit(event) {
   }
 }
 
-function unpair(peer) {
-  if (ui.confirmingUnpair !== peer.id) {
-    ui.confirmingUnpair = peer.id;
-    setTimeout(() => {
-      if (ui.confirmingUnpair === peer.id) {
-        ui.confirmingUnpair = null;
-        render();
-      }
-    }, 4000);
-    render();
-    return;
-  }
-  ui.confirmingUnpair = null;
-  api.unpair(peer.id);
-}
 
 async function grant(permission) {
   // The first request makes macOS show its own prompt and adds LanBridge to
@@ -397,7 +386,9 @@ function pairedRows(peer) {
         h('span', { class: 'caption' }, osLabel(peer.os), peer.address ? ` · ${peer.address}` : ''),
       ),
       state,
-      h('button', { onclick: () => unpair(peer) }, ui.confirmingUnpair === peer.id ? 'Confirm unpair' : 'Unpair'),
+      // No confirmation: it takes effect at once on both machines, and
+      // pairing again is one click because the device stays remembered.
+      h('button', { onclick: () => api.unpair(peer.id) }, 'Unpair'),
     ),
   ];
   if (peer.error) rows.push(h('p', { class: 'row-note error' }, 'Refused: ', peer.error));
@@ -428,6 +419,34 @@ function pairedRows(peer) {
     }
   }
   return rows;
+}
+
+/** A device that was paired before and is not now. Its key is still on
+ * file, so pairing again needs no code. */
+function rememberedRows(peer) {
+  const here = peer.status === 'available';
+  return [
+    h(
+      'div',
+      { class: 'row' },
+      h(
+        'div',
+        { class: 'who' },
+        h('span', { class: 'name' }, peer.name),
+        h('span', { class: 'caption' }, osLabel(peer.os), ' · Remembered', peer.address ? ` · ${peer.address}` : ''),
+      ),
+      here ? h('span', { class: 'done' }, 'Available') : h('span', { class: 'label' }, 'Not on the network'),
+      h(
+        'span',
+        { class: 'row-actions' },
+        h('button', { class: 'quiet', title: 'Delete this device. It will need a code to pair again.', onclick: () => api.forget(peer.id) }, 'Forget'),
+        h('button', { class: 'primary', onclick: () => api.pairAgain(peer.id) }, 'Pair'),
+      ),
+    ),
+    peer.error && h('p', { class: 'row-note error' }, 'Refused: ', peer.error),
+    !here &&
+      h('p', { class: 'row-note caption' }, `Open LanBridge on ${peer.name}. It appears here as available, and Pair needs no code.`),
+  ];
 }
 
 function availableRows(peer) {
@@ -466,7 +485,8 @@ function availableRows(peer) {
 
 function mainView() {
   const snap = ui.snap;
-  const paired = snap.peers.filter((p) => p.paired);
+  const paired = snap.peers.filter((p) => p.paired && p.linked);
+  const remembered = snap.peers.filter((p) => p.paired && !p.linked);
   const available = snap.peers.filter((p) => !p.paired);
   const linked = paired.find((p) => p.status === 'connected') || null;
   const focus = linked || paired[0] || null;
@@ -550,6 +570,7 @@ function mainView() {
       { class: 'pane' },
       h('div', { class: 'pane-head' }, h('h2', null, 'Devices')),
       paired.map(pairedRows),
+      remembered.map(rememberedRows),
       available.map(availableRows),
       snap.peers.length === 0 &&
         h(

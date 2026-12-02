@@ -34,6 +34,8 @@ const PAIRING_ATTEMPTS: u32 = 5;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a session that has said goodbye waits for the peer to hang up.
+const GOODBYE_WAIT: Duration = Duration::from_millis(500);
 const PING_EVERY: Duration = Duration::from_millis(500);
 /// Silence after which a peer is treated as gone.
 const PEER_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -101,8 +103,14 @@ pub struct PeerView {
     pub fingerprint: String,
     pub name: String,
     pub os: String,
+    /// True if this device's key is on file: it has been paired with a code
+    /// at some point and not forgotten since.
     pub paired: bool,
-    /// `connected`, `connecting`, `searching` (paired) or `available` (not paired).
+    /// True if it is paired now. False for a device that is only
+    /// remembered, after either user unpaired.
+    pub linked: bool,
+    /// `connected`, `connecting` or `searching` for a device that is paired
+    /// now; otherwise `available` if it can be seen on the network, or `away`.
     pub status: &'static str,
     pub address: Option<String>,
     pub latency_ms: Option<u32>,
@@ -155,6 +163,9 @@ struct State {
     found: HashMap<String, Found>,
     conns: HashMap<String, Conn>,
     dialing: HashSet<String>,
+    /// Remembered devices the user has just asked to pair with again. The
+    /// next connection to each opens with [`Message::Link`].
+    linking: HashSet<String>,
     errors: HashMap<String, String>,
     address: Option<String>,
     discovery_error: Option<String>,
@@ -359,14 +370,54 @@ impl Net {
         Err(last)
     }
 
-    /// Forgets a paired device. It can no longer connect until paired again.
+    /// Unpairs a device, at once and on both machines. The connection is
+    /// dropped and neither side tries to reconnect. Both still remember each
+    /// other, so [`Net::pair_again`] needs no code. If the other device is
+    /// not connected now, it finds out the next time it tries.
     pub fn unpair(&self, id: &str) {
         {
             let mut st = self.inner.lock();
+            let Some(peer) = st.config.peer_mut(id) else { return };
+            peer.linked = false;
+            st.linking.remove(id);
+            st.errors.remove(id);
             if let Some(conn) = st.conns.remove(id) {
-                let _ = conn.tx.send(SessionEvent::Send(Message::Bye));
+                let _ = conn.tx.send(SessionEvent::Send(Message::Unlink));
+            }
+            self.inner.save(&st);
+        }
+        self.inner.publish();
+    }
+
+    /// Pairs again with a remembered device, without a code: its key is
+    /// still on file from the first pairing. Returns false if the device is
+    /// not remembered.
+    pub fn pair_again(&self, id: &str) -> bool {
+        {
+            let mut st = self.inner.lock();
+            let Some(peer) = st.config.peer_mut(id) else { return false };
+            peer.linked = true;
+            st.linking.insert(id.to_string());
+            st.errors.remove(id);
+            self.inner.save(&st);
+        }
+        self.inner.publish();
+        let (inner, id) = (self.inner.clone(), id.to_string());
+        spawn("lanbridge-dial", move || inner.dial(id));
+        true
+    }
+
+    /// Forgets a device altogether: its key is deleted, and it cannot
+    /// connect until it is paired again with a code. If it is connected it
+    /// is told to unpair, so it stops trying.
+    pub fn forget(&self, id: &str) {
+        {
+            let mut st = self.inner.lock();
+            if let Some(conn) = st.conns.remove(id) {
+                let _ = conn.tx.send(SessionEvent::Send(Message::Unlink));
             }
             st.config.peers.retain(|p| p.public_key != id);
+            st.linking.remove(id);
             st.errors.remove(id);
             self.inner.save(&st);
         }
@@ -383,7 +434,7 @@ impl Net {
             st.config
                 .peers
                 .iter()
-                .filter(|p| !st.conns.contains_key(&p.public_key))
+                .filter(|p| p.linked && !st.conns.contains_key(&p.public_key))
                 .map(|p| (p.public_key.clone(), inner.hello_for(p)))
                 .collect()
         };
@@ -563,6 +614,7 @@ impl Snapshot {
             json_str(&mut peers, "name", &p.name);
             json_str(&mut peers, "os", &p.os);
             json_raw(&mut peers, "paired", if p.paired { "true" } else { "false" });
+            json_raw(&mut peers, "linked", if p.linked { "true" } else { "false" });
             json_str(&mut peers, "status", p.status);
             json_opt(&mut peers, "address", p.address.as_deref());
             json_raw(&mut peers, "latencyMs", &p.latency_ms.map_or("null".into(), |ms| ms.to_string()));
@@ -688,6 +740,12 @@ impl Inner {
                 let conn = st.conns.get(&p.public_key);
                 let status = if conn.is_some() {
                     "connected"
+                } else if !p.linked {
+                    if st.found.contains_key(&p.public_key) {
+                        "available"
+                    } else {
+                        "away"
+                    }
                 } else if st.dialing.contains(&p.public_key) {
                     "connecting"
                 } else {
@@ -703,6 +761,7 @@ impl Inner {
                     name: p.name.clone(),
                     os: p.os.clone(),
                     paired: true,
+                    linked: p.linked,
                     status,
                     address,
                     latency_ms: conn.and_then(|c| c.latency_ms),
@@ -724,6 +783,7 @@ impl Inner {
                 name: f.name.clone(),
                 os: f.os.as_str().into(),
                 paired: false,
+                linked: false,
                 status: "available",
                 address: Some(f.addr.to_string()),
                 latency_ms: None,
@@ -785,6 +845,7 @@ impl Inner {
             role_counter: 0,
             peer_edge: if self.my_id < id { Edge::Right } else { Edge::Left },
             layout_counter: 0,
+            linked: true,
         });
         st.errors.remove(&id);
         st.config.save(&self.dir)?;
@@ -798,7 +859,7 @@ impl Inner {
                 let dial = {
                     let mut st = self.lock();
                     st.found.insert(id.clone(), Found { name, os, addr, last_seen: Instant::now() });
-                    st.config.peer(&id).is_some() && !st.conns.contains_key(&id) && !st.dialing.contains(&id)
+                    st.config.peer(&id).is_some_and(|p| p.linked) && !st.conns.contains_key(&id) && !st.dialing.contains(&id)
                 };
                 if dial {
                     let inner = self.clone();
@@ -828,6 +889,8 @@ impl Inner {
                 st.config
                     .peers
                     .iter()
+                    // A device that is only remembered is left alone.
+                    .filter(|p| p.linked)
                     .map(|p| &p.public_key)
                     .filter(|id| !st.conns.contains_key(*id) && !st.dialing.contains(*id))
                     .cloned()
@@ -853,7 +916,7 @@ impl Inner {
     fn dial(self: Arc<Self>, peer_id: String) {
         let (key, addrs, hello) = {
             let mut st = self.lock();
-            let Some(peer) = st.config.peer(&peer_id) else { return };
+            let Some(peer) = st.config.peer(&peer_id).filter(|p| p.linked) else { return };
             if st.closing || st.conns.contains_key(&peer_id) {
                 return;
             }
@@ -1001,25 +1064,61 @@ impl Inner {
         };
         // From here a silent peer is a dead one.
         let _ = stream.set_read_timeout(Some(PEER_TIMEOUT));
-        {
+        let hello = handshake.hello.clone();
+        let (mut reader, mut writer) = handshake.split(read_half, stream);
+
+        // The handshake proved who this is: a device whose key is on file.
+        // Whether it may come in is a second question. A device that has
+        // been unpaired is still remembered, and is let back in only if its
+        // user has just asked to pair again, which it says first of all.
+        let (linked, asking) = {
             let mut st = self.lock();
             if we_initiated {
                 st.dialing.remove(&peer_id);
             }
+            let asking = st.linking.remove(&peer_id);
+            match st.config.peer(&peer_id) {
+                Some(peer) if !st.closing => (peer.linked, asking),
+                // Forgotten while the handshake was in flight, or quitting.
+                _ => return,
+            }
+        };
+        if !linked {
+            let invited = !we_initiated && matches!(reader.recv(), Ok(Message::Link));
+            if !invited {
+                // It was unpaired here while it was away. Telling it so
+                // makes it stop trying.
+                let _ = writer.send(&Message::Unlink);
+                return;
+            }
+        }
+        // Written here, ahead of everything else this side sends, because
+        // the other side takes only its first message as the request.
+        if asking && writer.send(&Message::Link).is_err() {
+            return;
+        }
+        {
+            let mut st = self.lock();
             if st.closing {
                 return;
             }
-            // Unpaired while the handshake was in flight.
+            // Forgotten in the meantime.
             let Some(peer) = st.config.peer_mut(&peer_id) else { return };
-            peer.name = clean_name(&handshake.hello.name);
-            peer.os = handshake.hello.os.as_str().into();
+            if linked && !peer.linked {
+                // Unpaired in the moment since it was looked at. The other
+                // device is told when it next tries.
+                return;
+            }
+            peer.linked = true;
+            peer.name = clean_name(&hello.name);
+            peer.os = hello.os.as_str().into();
             if we_initiated {
                 peer.last_addr = Some(addr.to_string());
             }
-            merge_role(peer, &self.my_id, handshake.hello.role);
+            merge_role(peer, &self.my_id, hello.role);
             let layout = LayoutClaim { counter: peer.layout_counter, peer_edge: peer.peer_edge };
             self.save(&st);
-            // The first thing each side sends is how it thinks the screens
+            // The first thing queued is how this side thinks the screens
             // are arranged, so the two settle on one arrangement.
             let _ = tx.send(SessionEvent::Send(Message::Layout(layout)));
 
@@ -1042,7 +1141,6 @@ impl Inner {
         }
         self.publish();
 
-        let (mut reader, mut writer) = handshake.split(read_half, stream);
         spawn("lanbridge-read", move || loop {
             let received = reader.recv();
             let failed = received.is_err();
@@ -1052,6 +1150,7 @@ impl Inner {
         });
 
         let mut next_ping = Instant::now();
+        let mut said_goodbye = false;
         let mut ping_id = 0u32;
         let mut ping_sent = Instant::now();
         loop {
@@ -1091,7 +1190,11 @@ impl Inner {
             }
             match event {
                 Ok(SessionEvent::Send(message)) => {
-                    if writer.send(&message).is_err() || message == Message::Bye {
+                    if writer.send(&message).is_err() {
+                        break;
+                    }
+                    if matches!(message, Message::Bye | Message::Unlink) {
+                        said_goodbye = true;
                         break;
                     }
                 }
@@ -1139,6 +1242,21 @@ impl Inner {
                         self.publish();
                     }
                     Message::Bye => break,
+                    // The other user unpaired: so does this side. The
+                    // device stays remembered.
+                    Message::Unlink => {
+                        let mut st = self.lock();
+                        if let Some(peer) = st.config.peer_mut(&peer_id) {
+                            peer.linked = false;
+                        }
+                        st.linking.remove(&peer_id);
+                        self.save(&st);
+                        break;
+                    }
+                    // Only means something as the first message from a
+                    // device that was unpaired, which is handled before
+                    // the session starts.
+                    Message::Link => {}
                     // Input and clipboard traffic belongs to whoever is
                     // driving the keyboard, mouse and clipboard.
                     other => {
@@ -1157,6 +1275,20 @@ impl Inner {
             }
         }
 
+        if said_goodbye {
+            // The last message has to arrive: closing outright, with
+            // anything from the peer still unread, can make the operating
+            // system throw away what was just sent. So only the sending
+            // half is closed, and the peer is given a moment to hang up.
+            let _ = closer.shutdown(Shutdown::Write);
+            let until = Instant::now() + GOODBYE_WAIT;
+            loop {
+                match events.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                    Ok(SessionEvent::Received(Err(_))) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        }
         // Unblocks the reading thread.
         let _ = closer.shutdown(Shutdown::Both);
         {
@@ -1343,6 +1475,7 @@ mod tests {
                 name: "Mac".into(),
                 os: "macos".into(),
                 paired: true,
+                linked: true,
                 status: "connected",
                 address: Some("192.168.1.42".into()),
                 latency_ms: Some(1),
@@ -1357,7 +1490,7 @@ mod tests {
                 r#"{{"deviceName":"PC \"one\"","fingerprint":"AAAA-BBBB-CCCC-DDDD","os":"windows","build":"dev","#,
                 r#""port":51234,"address":"192.168.1.20","discoveryError":null,"inputError":null,"checkUpdates":false,"#,
                 r#""pairing":{{"code":"482913","expiresAtMs":1700000000000}},"pairingNotice":null,"#,
-                r#""peers":[{{"id":"{}","fingerprint":"1111-2222-3333-4444","name":"Mac","os":"macos","paired":true,"#,
+                r#""peers":[{{"id":"{}","fingerprint":"1111-2222-3333-4444","name":"Mac","os":"macos","paired":true,"linked":true,"#,
                 r#""status":"connected","address":"192.168.1.42","latencyMs":1,"localControls":true,"#,
                 r#""peerEdge":"right","activity":"idle","error":null}}]}}"#
             ),

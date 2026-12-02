@@ -85,6 +85,19 @@ If a machine does not appear, choose **Pair by address** and type the address
 shown under **This device** on the other machine, for example
 `192.168.1.20:51234`.
 
+**Unpair** on either machine unpairs both, at once and without asking. The
+connection drops and neither tries to reconnect. Each machine still
+*remembers* the other: it stays in the list, marked **Available** while it
+can be seen on the network, with two buttons.
+
+- **Pair** pairs the two again with one click, from either machine. No code
+  is needed, because the key from the first pairing is still on file.
+- **Forget** deletes that key. The device then needs a code to pair again.
+
+A remembered device is still a trusted one: anyone at either machine can
+pair them again with that one click. Use **Forget** when you want it to
+take the code again, for a machine you are giving away, for example.
+
 ### Sharing the keyboard and mouse
 
 Once connected, the window shows two more panes. They stay in sync between
