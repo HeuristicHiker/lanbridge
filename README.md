@@ -160,6 +160,9 @@ there is one, you choose:
 - **Update and restart** downloads the new build, puts it where the running
   copy is, and reopens LanBridge. Nothing happens without that click, and
   no installer or background helper is involved.
+  - Before it closes, LanBridge unpairs the other machine, so the new build
+    starts with nothing connected. The machines stay remembered: choose
+    **Pair** on either one afterwards.
   - On Windows the program file is replaced where it sits, under the name
     it already has, so the firewall rule you allowed still applies.
   - On macOS the app in Applications is replaced. It has to be running from

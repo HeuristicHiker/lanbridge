@@ -389,6 +389,30 @@ impl Net {
         self.inner.publish();
     }
 
+    /// Unpairs every paired device, as [`Net::unpair`] does for one, and
+    /// waits a moment for the connected ones to have been told. For when
+    /// this copy of the app is about to be replaced: the new copy then
+    /// starts with nothing connected, and the user pairs again by hand.
+    /// Returns how many devices were unpaired.
+    pub fn unpair_all(&self) -> usize {
+        let (ids, connected): (Vec<String>, bool) = {
+            let st = self.inner.lock();
+            let ids: Vec<String> = st.config.peers.iter().filter(|p| p.linked).map(|p| p.public_key.clone()).collect();
+            let connected = ids.iter().any(|id| st.conns.contains_key(id));
+            (ids, connected)
+        };
+        for id in &ids {
+            self.unpair(id);
+        }
+        if connected {
+            // Each session says so to its peer and then waits this long
+            // for the peer to hang up. The caller is about to quit, which
+            // would otherwise cut that short.
+            thread::sleep(GOODBYE_WAIT + Duration::from_millis(100));
+        }
+        ids.len()
+    }
+
     /// Pairs again with a remembered device, without a code: its key is
     /// still on file from the first pairing. Returns false if the device is
     /// not remembered.

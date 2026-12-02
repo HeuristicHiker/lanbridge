@@ -197,7 +197,7 @@ function updatesPane() {
     );
   else if (u.state === 'downloading') status = h('p', { class: 'label' }, `Downloading build ${u.latest}`);
   else if (u.state === 'installing')
-    status = h('p', { class: 'label' }, `Installing build ${u.latest}. LanBridge will close and reopen.`);
+    status = h('p', { class: 'label' }, `Installing build ${u.latest}. LanBridge will unpair, close and reopen.`);
   else if (u.state === 'downloaded')
     status = h(
       'div',
@@ -232,7 +232,7 @@ function updatesPane() {
     h(
       'p',
       { class: 'caption' },
-      'Checking contacts github.com; nothing else in LanBridge uses the internet. "Update and restart" replaces this copy with the new build and reopens it. "Download only" saves the new build to your Downloads folder and does nothing more.',
+      'Checking contacts github.com; nothing else in LanBridge uses the internet. "Update and restart" unpairs the other machine, replaces this copy with the new build and reopens it; pair again afterwards with one click. "Download only" saves the new build to your Downloads folder and does nothing more.',
     ),
   );
 }

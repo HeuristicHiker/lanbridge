@@ -213,6 +213,18 @@ fn unpairing_on_one_device_unpairs_both_and_both_remember() {
 }
 
 #[test]
+fn unpairing_everything_tells_the_other_device_before_returning() {
+    let (a, b) = paired_pair();
+    assert_eq!(a.net.unpair_all(), 1);
+    // The app quits straight after this call, so the other device must
+    // already have been told by the time it returns.
+    assert!(remembered(&a.net.snapshot()));
+    assert!(remembered(&b.net.snapshot()), "b was told before the call returned");
+    assert_eq!(a.net.unpair_all(), 0, "nothing left to unpair");
+    cleanup([a, b]);
+}
+
+#[test]
 fn a_device_unpaired_while_away_finds_out_when_it_returns() {
     let (a, b) = paired_pair();
     let a_on_b = b.net.snapshot().peers[0].id.clone();

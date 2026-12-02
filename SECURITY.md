@@ -511,6 +511,12 @@ Nothing is installed without a click, and nothing checks in the background.
   a name that includes its build id, for example
   `lanbridge-windows-x64-29fbc8b.exe`. The app does not open, run or
   install it.
+- **Update and restart unpairs first.** Once the new build is in place and
+  before the running copy closes, every paired device is unpaired, on both
+  machines. A build you have not run before therefore never starts already
+  connected to another machine: nothing can send it input, or receive
+  yours, until you choose **Pair** again. The devices stay remembered, so
+  that needs no code.
 - **Update and restart.** The new build is downloaded next to the running
   copy and swapped with it by renaming: the running copy becomes
   `<name>.old`, the new one takes its name. LanBridge then closes its

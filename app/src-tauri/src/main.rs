@@ -130,6 +130,11 @@ async fn download_update() -> Result<String, String> {
 
 /// Replaces this copy of the app with the newest build, opens that, and
 /// quits. If anything fails before the swap, this copy carries on untouched.
+///
+/// Once the new build is in place, every device is unpaired before this
+/// copy closes: both machines are told, so the new copy starts with nothing
+/// connected and nothing can take the keyboard and mouse until the user
+/// pairs again. The devices stay remembered, so that is one click.
 #[tauri::command]
 async fn install_update(handle: AppHandle) -> Result<(), String> {
     let installed = tauri::async_runtime::spawn_blocking(update::install).await.map_err(|e| e.to_string())??;
@@ -139,6 +144,7 @@ async fn install_update(handle: AppHandle) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         if let Some(app) = closing.try_state::<App>() {
             if let Ok(core) = &app.0 {
+                core.net().unpair_all();
                 core.shutdown();
             }
         }
