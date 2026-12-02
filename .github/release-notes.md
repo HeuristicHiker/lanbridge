@@ -1,3 +1,6 @@
+⚠️ **Testing is still in progress. Use at your own risk.** This tool takes
+over a keyboard and mouse and is still being tested on real machines.
+
 The newest build of `main`, replaced on every push. The app shows its build
 id at the bottom of the window; both machines should show the same one.
 

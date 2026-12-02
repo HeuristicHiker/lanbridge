@@ -4,6 +4,12 @@ Share one keyboard, mouse and clipboard between a Windows PC and a Mac on the
 same network. No service, no driver, nothing that starts at boot: you open it
 on each machine when you want it, and quitting it leaves nothing running.
 
+> ⚠️ **Testing is still in progress. Use at your own risk.** This tool takes
+> over a keyboard and mouse, and it is still being tested on real machines.
+> Expect rough edges, and know how to get out: Ctrl+Alt+Shift+Esc
+> (Control+Option+Shift+Esc on a Mac) brings input back, and quitting the
+> app ends everything it does.
+
 > **Status: preview.** The two machines find each other, pair, and share
 > keyboard, mouse and clipboard (text and images) over an encrypted
 > connection.

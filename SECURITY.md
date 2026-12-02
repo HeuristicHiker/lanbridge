@@ -6,6 +6,7 @@ you run it.
 
 ## TL;DR
 
+- ⚠️ **Testing is still in progress. Use at your own risk.**
 - **Status.** Preview. Keyboard, mouse and clipboard sharing (text and
   images) work.
   Nothing here has had an outside security audit.
