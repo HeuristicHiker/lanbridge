@@ -4,7 +4,8 @@
 //
 // Serve the `app` folder with any static file server and open
 // /ui/index.html?scene=NAME, where NAME is one of: empty, found, pairing,
-// searching, linked, remembered, controlling, blocked, refused, permissions.
+// searching, linked, remembered, controlling, blocked, refused, permissions,
+// second.
 
 const mac = {
   id: 'b1'.repeat(32),
@@ -100,6 +101,13 @@ async function invoke(command, args = {}) {
   switch (command) {
     case 'get_state':
       return state;
+    case 'startup':
+      return { alreadyRunning: scene === 'second' };
+    case 'use_running':
+      return undefined;
+    case 'replace_running':
+      await new Promise((r) => setTimeout(r, 1200));
+      throw 'The other copy did not close. Close it yourself, then open LanBridge again.';
     case 'privileges':
       return { elevated: state.os === 'windows' ? false : null };
     case 'permissions':

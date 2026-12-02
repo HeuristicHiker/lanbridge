@@ -26,7 +26,7 @@ mod wire;
 
 pub use config::default_dir;
 pub use error::NetError;
-pub use instance::{activate_running, InstanceLock};
+pub use instance::{activate_running, quit_running, InstanceLock};
 pub use manager::{Net, Options, PairingView, PeerView, Snapshot};
 
 /// Mixed into every handshake so a lanbridge handshake can never be confused

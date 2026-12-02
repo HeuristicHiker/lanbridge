@@ -11,6 +11,8 @@ const ui = {
   snap: null,
   fatal: null,
   perms: null,
+  /** Set when this launch found another copy already running: {busy, error}. */
+  second: null,
   /** On Windows, whether the app runs as administrator; null elsewhere, undefined until asked. */
   elevated: undefined,
   permsSkipped: false,
@@ -32,6 +34,11 @@ const ui = {
 let invoke;
 
 const api = {
+  startup: () => invoke('startup'),
+  /** Keep the copy that was already running; this one closes. */
+  useRunning: () => invoke('use_running'),
+  /** Close the copy that was already running and start this one. */
+  replaceRunning: () => invoke('replace_running'),
   state: () => invoke('get_state'),
   startPairing: () => invoke('start_pairing'),
   cancelPairing: () => invoke('cancel_pairing'),
@@ -720,7 +727,53 @@ function permissionsView() {
   );
 }
 
+async function replaceRunning() {
+  ui.second = { busy: true, error: null };
+  render();
+  try {
+    await api.replaceRunning();
+  } catch (error) {
+    ui.second = { busy: false, error: message(error) };
+    render();
+  }
+}
+
+/** Shown instead of everything else by a second launch. */
+function alreadyRunningView() {
+  const s = ui.second;
+  return h(
+    'main',
+    null,
+    header('Already running', h('p', { class: 'status' }, h('span', { class: 'dot' }), 'One copy at a time')),
+    h(
+      'section',
+      { class: 'pane block' },
+      h('h2', null, 'Another copy is open'),
+      h(
+        'p',
+        null,
+        'LanBridge is already running on this machine. Two copies would both try to share the same keyboard and mouse, so only one runs at a time.',
+      ),
+      s.busy
+        ? h('p', { class: 'label' }, 'Closing the other copy')
+        : h(
+            'div',
+            { class: 'row-actions' },
+            h('button', { class: 'primary', onclick: () => api.useRunning() }, 'Use the one already running'),
+            h('button', { onclick: replaceRunning }, 'Close it and start here'),
+          ),
+      s.error && h('p', { class: 'error' }, 'Failed: ', s.error),
+      h(
+        'p',
+        { class: 'caption' },
+        '"Use the one already running" closes this window and brings the other forward. "Close it and start here" quits the other copy, which unpairs it, and opens this one in its place.',
+      ),
+    ),
+  );
+}
+
 function view() {
+  if (ui.second) return alreadyRunningView();
   if (ui.fatal) {
     return h('main', null, header('Cannot start', null), h('p', { class: 'error selectable' }, 'Failed: ', ui.fatal));
   }
@@ -753,6 +806,21 @@ function render() {
 
 function start() {
   invoke = window.__TAURI__.core.invoke;
+  // A second launch shows one question and starts nothing else.
+  api.startup().then(
+    (startup) => {
+      if (startup && startup.alreadyRunning) {
+        ui.second = { busy: false, error: null };
+        render();
+      } else {
+        run();
+      }
+    },
+    () => run(),
+  );
+}
+
+function run() {
   window.__TAURI__.event.listen('state', (event) => {
     ui.snap = event.payload;
     // The app has the last word on the arrangement.

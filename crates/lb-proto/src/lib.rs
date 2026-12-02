@@ -46,6 +46,10 @@ pub enum ConnKind {
     /// A second launch on the same machine asking the running app to show
     /// its window. Honoured only from the loopback address; nothing follows.
     Activate = 3,
+    /// A second launch on the same machine asking the running app to quit,
+    /// because the user chose to use the new copy instead. Honoured only
+    /// from the loopback address; nothing follows.
+    Quit = 4,
 }
 
 impl ConnKind {
@@ -54,6 +58,7 @@ impl ConnKind {
             1 => Some(Self::Pair),
             2 => Some(Self::Session),
             3 => Some(Self::Activate),
+            4 => Some(Self::Quit),
             _ => None,
         }
     }

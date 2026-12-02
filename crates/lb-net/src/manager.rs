@@ -140,6 +140,8 @@ struct Inner {
     port: u16,
     on_activate: Option<Box<dyn Fn() + Send + Sync>>,
     on_message: Option<Box<dyn Fn(&str, Message) + Send + Sync>>,
+    /// Called when a second launch on this machine asks this copy to quit.
+    on_quit: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     state: Mutex<State>,
     published: Mutex<Published>,
     discovery: Mutex<Option<Discovery>>,
@@ -259,6 +261,7 @@ impl Net {
             port,
             on_activate: opts.on_activate,
             on_message: opts.on_message,
+            on_quit: Mutex::new(None),
             state: Mutex::new(State { config, address: local_address(), ..State::default() }),
             published: Mutex::new(Published { last: first, subscribers: Vec::new() }),
             discovery: Mutex::new(None),
@@ -387,6 +390,13 @@ impl Net {
             self.inner.save(&st);
         }
         self.inner.publish();
+    }
+
+    /// Sets what happens when a second launch on this machine asks this
+    /// copy to quit so that it can take over. Without one the request is
+    /// ignored. Only requests from this machine itself are passed on.
+    pub fn on_quit_request(&self, quit: Box<dyn Fn() + Send + Sync>) {
+        *self.inner.on_quit.lock().unwrap() = Some(quit);
     }
 
     /// Unpairs every paired device, as [`Net::unpair`] does for one, and
@@ -1033,6 +1043,14 @@ impl Inner {
             Some(ConnKind::Activate) => {
                 if let (true, Some(activate)) = (addr.ip().is_loopback(), &self.on_activate) {
                     activate();
+                }
+            }
+            // The same goes for asking it to quit.
+            Some(ConnKind::Quit) => {
+                if addr.ip().is_loopback() {
+                    if let Some(quit) = self.on_quit.lock().unwrap().as_ref() {
+                        quit();
+                    }
                 }
             }
             None => {}

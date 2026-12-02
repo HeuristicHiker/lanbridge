@@ -75,6 +75,10 @@ again.
 
 ## Using it
 
+Only one copy of LanBridge runs at a time on a machine. If you open it while
+it is already running, the new window says so and asks which to keep: the
+one already running, or this one (the other is then closed for you).
+
 1. Open LanBridge on both machines. Each should list the other under
    **Devices** within a few seconds.
 2. On one machine choose **Show pairing code**. On the other, choose **Pair**

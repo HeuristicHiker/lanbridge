@@ -234,6 +234,11 @@ What an unauthenticated sender can make the app do:
     private key.
   - *"Show your window" request:* accepted only from the same machine. It
     brings the window forward and does nothing else.
+  - *"Quit" request:* accepted only from the same machine. It closes the
+    app exactly as closing its window does. A second launch sends it when
+    you choose to use the new copy instead of the one already running. Any
+    program running as you could already end the app, so this hands out
+    nothing new.
   - Every handshake has an 8 second deadline, and no message can be larger
     than 65,535 bytes.
 - **UDP.** Parse one fixed-layout packet of at most about 110 bytes and
@@ -354,7 +359,7 @@ on macOS). Nothing machine-specific is in this repository.
 |---|---|---|
 | `identity.key` | This device's private and public key | **Yes.** Not encrypted. Readable by you (and by anything running as you). On macOS it is created with owner-only permissions; on Windows it relies on your profile folder's permissions. |
 | `settings.conf` | Listening port; for each paired or remembered device its public key, name, last address and whether it is paired now | Low. Public keys are not secret. |
-| `lanbridge.lock` | Empty. Held open while the app runs so a second copy does not start | No |
+| `lanbridge.lock` | Empty. Held open while the app runs, so a second launch knows a copy is already running | No |
 
 The web view also keeps a cache folder
 (`%LOCALAPPDATA%\io.github.heuristichiker.lanbridge` on Windows). It holds no
@@ -391,10 +396,12 @@ The interface is plain HTML, CSS and JavaScript shown in the system web view
   network, including fonts.
 - The content security policy allows scripts, styles and fonts from the app
   itself only: no inline scripts, no `eval`, no remote origins.
-- The page can call nineteen commands in the app (read state, start or
+- The page can call twenty-two commands in the app (read state, start or
   cancel pairing, pair, connect, unpair, pair again, forget, set role, set
   the screen arrangement, five for updates, three for the macOS permission
-  screen, and one that says whether the app is running as administrator)
+  screen, one that says whether the app is running as administrator, and
+  three for a second launch: what kind of launch this is, use the copy
+  already running, or close it and start this one)
   and subscribe to the state updates the app pushes.
   Everything else in Tauri's built-in API is switched off, and the page has
   no file, shell or general network access.

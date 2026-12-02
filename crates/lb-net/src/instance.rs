@@ -3,8 +3,8 @@
 //! The first launch takes an exclusive lock on a file in the settings folder
 //! and holds it for as long as it runs. The operating system releases the
 //! lock when the process ends, however it ends, so nothing is ever left
-//! behind to clean up. A second launch that finds the lock taken asks the
-//! first to show its window and exits.
+//! behind to clean up. A second launch that finds the lock taken can ask the
+//! first to show its window, or to quit so that the second can take over.
 
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Write};
@@ -37,6 +37,20 @@ impl InstanceLock {
 /// Asks the copy already running from `dir` to bring its window forward.
 /// Returns whether the request was delivered.
 pub fn activate_running(dir: &Path) -> bool {
+    ask_running(dir, ConnKind::Activate)
+}
+
+/// Asks the copy already running from `dir` to quit, as if its window had
+/// been closed. Returns whether the request was delivered; the caller finds
+/// out that it worked by the lock coming free.
+pub fn quit_running(dir: &Path) -> bool {
+    ask_running(dir, ConnKind::Quit)
+}
+
+/// The running copy listens on the port in its settings file. These
+/// requests are five bytes over the loopback address, which is the only
+/// place it accepts them from.
+fn ask_running(dir: &Path, what: ConnKind) -> bool {
     let Ok(config) = Config::load(dir) else { return false };
     if config.port == 0 {
         return false;
@@ -44,6 +58,6 @@ pub fn activate_running(dir: &Path) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], config.port));
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(1)) else { return false };
     let mut request = MAGIC.to_vec();
-    request.push(ConnKind::Activate as u8);
+    request.push(what as u8);
     stream.write_all(&request).is_ok()
 }
