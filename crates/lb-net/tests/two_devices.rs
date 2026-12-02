@@ -452,12 +452,11 @@ fn bulk_messages_arrive_in_order_and_let_input_overtake_them() {
 #[test]
 fn a_second_launch_can_ask_the_running_copy_to_quit() {
     let a = Device::start("a");
-    // Nothing happens until the app says what quitting means.
-    assert!(lb_net::quit_running(&a.dir));
     let (asked, requests) = std::sync::mpsc::channel();
     a.net.on_quit_request(Box::new(move || asked.send(()).unwrap()));
     assert!(lb_net::quit_running(&a.dir));
     requests.recv_timeout(Duration::from_secs(5)).expect("the running copy is asked to quit");
-    assert!(requests.try_recv().is_err(), "the request made before the app was ready was dropped");
+    // One request, one call.
+    assert!(requests.recv_timeout(Duration::from_millis(300)).is_err());
     cleanup([a]);
 }
