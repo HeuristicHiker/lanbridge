@@ -225,6 +225,13 @@ fn privileges() -> Value {
     json!({ "elevated": permissions::elevated() })
 }
 
+/// Whether Windows is drawing no pointer on this machine because it has no
+/// mouse. Always false on a Mac.
+#[tauri::command]
+fn pointer() -> Value {
+    json!({ "notDrawn": lb_input::pointer_not_drawn() })
+}
+
 #[tauri::command]
 fn request_permission(permission: String) {
     if let Some(permission) = Permission::from_name(&permission) {
@@ -315,6 +322,7 @@ fn main() {
             show_download,
             permissions,
             privileges,
+            pointer,
             request_permission,
             open_permission_settings,
         ])

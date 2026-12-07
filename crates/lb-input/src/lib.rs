@@ -32,7 +32,7 @@ mod platform;
 use std::collections::BTreeSet;
 
 pub use lb_proto::Edge;
-pub use platform::{clipboard, emergency_release, init, Capture};
+pub use platform::{clipboard, emergency_release, init, pointer_not_drawn, Capture};
 
 /// One piece of keyboard or mouse input, in the units the wire uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

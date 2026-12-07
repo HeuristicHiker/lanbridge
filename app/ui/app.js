@@ -15,6 +15,8 @@ const ui = {
   second: null,
   /** On Windows, whether the app runs as administrator; null elsewhere, undefined until asked. */
   elevated: undefined,
+  /** True while Windows draws no pointer on this PC because it has no mouse. */
+  pointerNotDrawn: false,
   permsSkipped: false,
   /** The one inline form open at a time: {kind: 'pair'|'pairByAddress'|'address', id?, name?}. */
   form: null,
@@ -61,6 +63,7 @@ const api = {
   showDownload: (path) => invoke('show_download', { path }),
   permissions: () => invoke('permissions'),
   privileges: () => invoke('privileges'),
+  pointer: () => invoke('pointer'),
   requestPermission: (permission) => invoke('request_permission', { permission }),
   openPermissionSettings: (permission) => invoke('open_permission_settings', { permission }),
 };
@@ -544,6 +547,19 @@ function mainView() {
       ),
     snap.inputError &&
       h('p', { class: 'banner' }, h('span', null, h('span', { class: 'notice' }, 'Needs attention.'), ' ', snap.inputError)),
+    linked &&
+      !linked.localControls &&
+      ui.pointerNotDrawn &&
+      h(
+        'p',
+        { class: 'banner' },
+        h(
+          'span',
+          null,
+          h('span', { class: 'notice' }, 'Needs attention.'),
+          ` Windows shows no pointer on this PC because no mouse is plugged into it. ${linked.name} still moves and clicks it; you just cannot see it. To see it, plug any mouse into this PC, or turn on Mouse keys in Settings > Accessibility > Mouse. To keep the number pad typing digits, untick "Only use mouse keys when Num lock is on" there.`,
+        ),
+      ),
 
     linked &&
       h(
@@ -855,11 +871,22 @@ function run() {
     ui.elevated = privileges ? privileges.elevated : null;
     render();
   });
+  // A mouse can be plugged in, or Mouse keys turned on, at any time.
+  const refreshPointer = () =>
+    api.pointer().then((pointer) => {
+      const notDrawn = !!pointer && pointer.notDrawn === true;
+      if (notDrawn !== ui.pointerNotDrawn) {
+        ui.pointerNotDrawn = notDrawn;
+        render();
+      }
+    });
+  refreshPointer();
   setInterval(() => {
     // Only the countdown text changes each second; nothing is redrawn.
     const left = document.getElementById('pairing-left');
     if (left) left.textContent = pairingLeft();
     if (ui.perms && ui.perms.required) refreshPerms();
+    if (ui.snap && ui.snap.os === 'windows') refreshPointer();
   }, 1000);
 }
 

@@ -7,6 +7,11 @@ use crate::{Backend, CaptureEvent, Rect};
 
 pub fn init() {}
 
+/// Only Windows stops drawing the pointer for want of a mouse.
+pub fn pointer_not_drawn() -> bool {
+    false
+}
+
 pub struct Capture;
 
 impl Capture {

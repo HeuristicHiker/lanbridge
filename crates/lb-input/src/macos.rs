@@ -163,6 +163,11 @@ const PIXELS_PER_NOTCH: f64 = 30.0;
 /// Nothing to set up: macOS already reports real coordinates.
 pub fn init() {}
 
+/// Only Windows stops drawing the pointer for want of a mouse.
+pub fn pointer_not_drawn() -> bool {
+    false
+}
+
 /// The rectangle around every active display, in points, with the origin at
 /// the top left of the main display.
 fn desktop() -> Rect {

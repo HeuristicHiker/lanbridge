@@ -211,6 +211,13 @@ To remove lanbridge completely, delete the app and those folders.
 - **The controller's pointer is hidden, not moved.** While you are working on
   the other machine, the controller's pointer waits, hidden, at the edge it
   left by. On a Mac it can stay visible if it was left over the Dock.
+- **A Windows PC with no mouse plugged in shows no pointer.** Windows only
+  draws the pointer when it finds a mouse, so on a PC that is controlled
+  from the Mac and has none, the pointer moves and clicks unseen. The app
+  says so when it happens. Plug any mouse into the PC, or turn on **Mouse
+  keys** in Settings → Accessibility → Mouse; untick "Only use mouse keys
+  when Num lock is on" there to keep the number pad typing digits. lanbridge
+  does not change the setting for you.
 - **Several monitors.** The edge that crosses over is the outer edge of the
   whole desktop on that side.
 - **Caps Lock** pressed on a Windows keyboard does not toggle on the Mac.

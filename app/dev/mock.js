@@ -5,7 +5,7 @@
 // Serve the `app` folder with any static file server and open
 // /ui/index.html?scene=NAME, where NAME is one of: empty, found, pairing,
 // searching, linked, remembered, controlling, blocked, refused, permissions,
-// second.
+// second, nomouse.
 
 const mac = {
   id: 'b1'.repeat(32),
@@ -82,6 +82,7 @@ const scenes = {
     ],
   }),
   permissions: () => ({ ...base, os: 'macos', deviceName: 'Studio-Mac' }),
+  nomouse: () => ({ ...base, peers: [{ ...mac, localControls: false, peerEdge: 'bottom', activity: 'controlled' }] }),
 };
 
 const scene = new URLSearchParams(location.search).get('scene') || 'linked';
@@ -110,6 +111,8 @@ async function invoke(command, args = {}) {
       throw 'The other copy did not close. Close it yourself, then open LanBridge again.';
     case 'privileges':
       return { elevated: state.os === 'windows' ? false : null };
+    case 'pointer':
+      return { notDrawn: scene === 'nomouse' };
     case 'permissions':
       return perms;
     case 'start_pairing':

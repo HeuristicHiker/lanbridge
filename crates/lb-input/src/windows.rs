@@ -146,6 +146,7 @@ extern "system" {
     fn GetCursorPos(point: *mut Point) -> i32;
     fn SetCursorPos(x: i32, y: i32) -> i32;
     fn GetSystemMetrics(index: i32) -> i32;
+    fn SystemParametersInfoW(action: u32, size: u32, data: *mut c_void, update: u32) -> i32;
     fn GetAsyncKeyState(vk: i32) -> i16;
     fn SendInput(count: u32, inputs: *const Input, size: i32) -> u32;
     fn GetDpiForSystem() -> u32;
@@ -255,6 +256,10 @@ const SM_XVIRTUALSCREEN: i32 = 76;
 const SM_YVIRTUALSCREEN: i32 = 77;
 const SM_CXVIRTUALSCREEN: i32 = 78;
 const SM_CYVIRTUALSCREEN: i32 = 79;
+const SM_MOUSEPRESENT: i32 = 19;
+
+const SPI_GETMOUSEKEYS: u32 = 0x0036;
+const MKF_MOUSEKEYSON: u32 = 0x0001;
 
 const CF_BITMAP: u32 = 2;
 const CF_DIB: u32 = 8;
@@ -302,6 +307,36 @@ fn pixels_per_point() -> f64 {
     } else {
         dpi as f64 / 96.0
     }
+}
+
+/// The accessibility feature Mouse Keys, as Windows reports it.
+#[repr(C)]
+#[derive(Default)]
+struct MouseKeys {
+    size: u32,
+    flags: u32,
+    max_speed: u32,
+    time_to_max_speed: u32,
+    ctrl_speed: u32,
+    reserved1: u32,
+    reserved2: u32,
+}
+
+/// True while Windows is drawing no pointer because no mouse is plugged
+/// into this machine. Input replayed here still moves and clicks an unseen
+/// pointer. Windows draws it again once a mouse is plugged in or Mouse Keys
+/// is turned on; this only reads those two things and changes neither.
+pub fn pointer_not_drawn() -> bool {
+    // SAFETY: the first call takes a constant.
+    if unsafe { GetSystemMetrics(SM_MOUSEPRESENT) } != 0 {
+        return false;
+    }
+    let size = std::mem::size_of::<MouseKeys>() as u32;
+    let mut keys = MouseKeys { size, ..MouseKeys::default() };
+    // SAFETY: the structure is valid for writes and carries its own size.
+    // If Windows will not say, Mouse Keys is taken to be off.
+    let known = unsafe { SystemParametersInfoW(SPI_GETMOUSEKEYS, size, (&raw mut keys).cast(), 0) } != 0;
+    !(known && keys.flags & MKF_MOUSEKEYSON != 0)
 }
 
 fn is_down(vk: i32) -> bool {
